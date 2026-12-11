@@ -1,0 +1,3009 @@
+diff --git a/frontend/src/lib/xray/inbound-link.ts b/frontend/src/lib/xray/inbound-link.ts
+index e50f4cf..219085c 100644
+--- a/frontend/src/lib/xray/inbound-link.ts
++++ b/frontend/src/lib/xray/inbound-link.ts
+@@ -989,7 +989,10 @@ export function genTuicLink(input: GenTuicLinkInput): string {
+     (server.udp_relay_mode as string) || (rawSettings.udp_relay_mode as string) || 'native';
+   url.searchParams.set('udp_relay_mode', udpRelay);
+ 
+-  const allowInsecure = externalProxy?.allowInsecure ? '1' : '0';
++  // Self-signed certs from the protocol templates cannot be verified, and TUIC
++  // links have no pin parameter, so those links must skip verification.
++  const selfSigned = String(server.certificate ?? '').includes('/certs/selfsigned-');
++  const allowInsecure = externalProxy?.allowInsecure || selfSigned ? '1' : '0';
+   url.searchParams.set('allow_insecure', allowInsecure);
+ 
+   if (remark) {
+diff --git a/frontend/src/pages/inbounds/InboundTemplateModal.tsx b/frontend/src/pages/inbounds/InboundTemplateModal.tsx
+new file mode 100644
+index 0000000..f6ec8d0
+--- /dev/null
++++ b/frontend/src/pages/inbounds/InboundTemplateModal.tsx
+@@ -0,0 +1,523 @@
++import { useCallback, useEffect, useState } from 'react';
++import { useTranslation } from 'react-i18next';
++import {
++  Alert,
++  Button,
++  Form,
++  Input,
++  InputNumber,
++  message,
++  Modal,
++  Select,
++  Space,
++  Tag,
++  Tooltip,
++  Typography,
++} from 'antd';
++import { RadarChartOutlined, SyncOutlined } from '@ant-design/icons';
++
++import { HttpUtil, RandomUtil } from '@/utils';
++import {
++  createDefaultHysteriaClient,
++  createDefaultHysteriaInboundSettings,
++  createDefaultTrojanClient,
++  createDefaultTrojanInboundSettings,
++  createDefaultTuicClient,
++  createDefaultTuicInboundSettings,
++  createDefaultVlessClient,
++  createDefaultVlessInboundSettings,
++} from '@/lib/xray/inbound-defaults';
++import {
++  createHysteriaTlsSettingsWithDefaultCert,
++  createTlsSettingsWithDefaultCert,
++} from '@/lib/xray/inbound-tls-defaults';
++import { formValuesToWirePayload, rawInboundToFormValues } from '@/lib/xray/inbound-form-adapter';
++import { composeInboundTag } from '@/lib/xray/inbound-tag';
++import { InboundFormSchema } from '@/schemas/forms/inbound-form';
++import { SniffingSchema } from '@/schemas/primitives/sniffing';
++import { TcpStreamSettingsSchema } from '@/schemas/protocols/stream/tcp';
++import { HysteriaStreamSettingsSchema } from '@/schemas/protocols/stream/hysteria';
++import { RealityStreamSettingsSchema } from '@/schemas/protocols/security/reality';
++import type { RealityScanResult } from '@/generated/types';
++
++type Raw = Record<string, unknown>;
++
++type ItemKey = 'vless_reality' | 'trojan_tls' | 'hysteria2' | 'tuic';
++type TemplateKey = 'all' | ItemKey | 'anytls';
++
++interface TemplateItem {
++  key: ItemKey;
++  label: string;
++  remark: string;
++  protocol: string;
++  port: number;
++}
++
++interface SelfSignedCert {
++  cert: string;
++  key: string;
++  sha256: string;
++  certFile: string;
++  keyFile: string;
++}
++
++interface InboundTemplateModalProps {
++  open: boolean;
++  onClose: () => void;
++  usedPorts: number[];
++  onCreated: () => void;
++}
++
++const ITEMS: Record<ItemKey, Omit<TemplateItem, 'port'>> = {
++  vless_reality: {
++    key: 'vless_reality',
++    label: 'VLESS + Reality (Vision)',
++    remark: 'VLESS-Reality',
++    protocol: 'vless',
++  },
++  trojan_tls: { key: 'trojan_tls', label: 'Trojan', remark: 'Trojan-TLS', protocol: 'trojan' },
++  hysteria2: { key: 'hysteria2', label: 'Hysteria2', remark: 'Hysteria2', protocol: 'hysteria' },
++  tuic: { key: 'tuic', label: 'TUIC v5', remark: 'TUIC', protocol: 'tuic' },
++};
++
++const ALL_KEYS: ItemKey[] = ['vless_reality', 'trojan_tls', 'hysteria2', 'tuic'];
++const SELF_SIGNED: ItemKey[] = ['trojan_tls', 'hysteria2', 'tuic'];
++
++function pemLines(pem: string): string[] {
++  return pem.split('\n').filter((line) => line.trim() !== '');
++}
++
++// Inline certificate, the same shape the TLS form produces with "useFile" off.
++function withInlineCert(tls: Raw, cert: SelfSignedCert, sni: string): Raw {
++  const certs = Array.isArray(tls.certificates) ? (tls.certificates as Raw[]) : [];
++  const base = certs[0] ?? {};
++  tls.certificates = [
++    {
++      ...base,
++      useFile: false,
++      certificateFile: '',
++      keyFile: '',
++      certificate: pemLines(cert.cert),
++      key: pemLines(cert.key),
++    },
++  ];
++  tls.serverName = sni;
++  const settings =
++    tls.settings && typeof tls.settings === 'object' && !Array.isArray(tls.settings)
++      ? { ...(tls.settings as Raw) }
++      : {};
++  // Clients pin the self-signed certificate (share-link "pcs") instead of allowInsecure.
++  settings.pinnedPeerCertSha256 = [cert.sha256];
++  tls.settings = settings;
++  return tls;
++}
++
++export interface TemplateContext {
++  realityTarget: string;
++  realityNames: string[];
++  sni: string;
++  keys?: { privateKey: string; publicKey: string };
++  cert?: SelfSignedCert;
++}
++
++// Builds settings/streamSettings for one template, mirroring what the inbound
++// form sets when that protocol and security are picked by hand.
++export function buildTemplateInbound(key: ItemKey, ctx: TemplateContext): Raw {
++  const tcp = TcpStreamSettingsSchema.parse({ header: { type: 'none' } });
++  if (key === 'vless_reality') {
++    if (!ctx.keys) throw new Error('x25519');
++    const reality = RealityStreamSettingsSchema.parse({}) as Raw;
++    const host = ctx.realityTarget.split(':')[0] ?? '';
++    reality.target = ctx.realityTarget;
++    reality.serverNames = ctx.realityNames.length > 0 ? ctx.realityNames : [host];
++    reality.shortIds = RandomUtil.randomShortIds()
++      .split(',')
++      .map((s) => s.trim())
++      .filter(Boolean);
++    reality.privateKey = ctx.keys.privateKey;
++    const clientSide = { ...(reality.settings as Raw) };
++    clientSide.publicKey = ctx.keys.publicKey;
++    clientSide.spiderX = `/${RandomUtil.randomSeq(15)}`;
++    reality.settings = clientSide;
++    return {
++      settings: {
++        ...createDefaultVlessInboundSettings(),
++        clients: [createDefaultVlessClient({ flow: 'xtls-rprx-vision' })],
++      },
++      streamSettings: { network: 'tcp', security: 'reality', tcpSettings: tcp, realitySettings: reality },
++    };
++  }
++  const cert = ctx.cert;
++  if (!cert) throw new Error('certificate');
++  if (key === 'trojan_tls') {
++    return {
++      settings: { ...createDefaultTrojanInboundSettings(), clients: [createDefaultTrojanClient()] },
++      streamSettings: {
++        network: 'tcp',
++        security: 'tls',
++        tcpSettings: tcp,
++        tlsSettings: withInlineCert(createTlsSettingsWithDefaultCert('tcp'), cert, ctx.sni),
++      },
++    };
++  }
++  if (key === 'hysteria2') {
++    return {
++      settings: {
++        ...createDefaultHysteriaInboundSettings(),
++        clients: [createDefaultHysteriaClient()],
++      },
++      streamSettings: {
++        network: 'hysteria',
++        security: 'tls',
++        hysteriaSettings: HysteriaStreamSettingsSchema.parse({}),
++        tlsSettings: withInlineCert(createHysteriaTlsSettingsWithDefaultCert(), cert, ctx.sni),
++        finalmask: {
++          tcp: [],
++          udp: [{ type: 'salamander', settings: { password: RandomUtil.randomLowerAndNum(16) } }],
++        },
++      },
++    };
++  }
++  // TUIC runs outside Xray and reads its certificate from files.
++  const tuic = createDefaultTuicInboundSettings() as unknown as Raw;
++  tuic.server = {
++    ...(tuic.server as Raw),
++    certificate: cert.certFile,
++    private_key: cert.keyFile,
++    sni: ctx.sni,
++  };
++  tuic.clients = [createDefaultTuicClient()];
++  return {
++    settings: tuic,
++    streamSettings: { network: 'tcp', security: 'none', tcpSettings: tcp },
++  };
++}
++
++// Runs the built inbound through the same schema and wire adapter as the form.
++export function templatePayload(
++  item: Pick<TemplateItem, 'protocol' | 'port'>,
++  built: Raw,
++  remark: string,
++): { payload?: ReturnType<typeof formValuesToWirePayload>; error?: string; issues?: unknown } {
++  const settings = built.settings as Raw;
++  const streamSettings = built.streamSettings as Raw;
++  const values = rawInboundToFormValues({
++    protocol: item.protocol,
++    settings,
++    streamSettings,
++    sniffing: SniffingSchema.parse({}),
++    port: item.port,
++    listen: '',
++    tag: composeInboundTag({
++      port: item.port,
++      nodeId: null,
++      protocol: item.protocol,
++      streamSettings,
++      settings,
++    }),
++    remark,
++    enable: true,
++    trafficReset: 'never',
++    shareAddrStrategy: 'listen',
++  });
++  const parsed = InboundFormSchema.safeParse(values);
++  if (!parsed.success) {
++    const issue = parsed.error.issues[0];
++    return {
++      error: `${issue?.path.join('.') ?? ''} ${issue?.message ?? ''}`.trim(),
++      issues: parsed.error.issues,
++    };
++  }
++  return { payload: formValuesToWirePayload(parsed.data) };
++}
++
++export default function InboundTemplateModal({
++  open,
++  onClose,
++  usedPorts,
++  onCreated,
++}: InboundTemplateModalProps) {
++  const { t } = useTranslation();
++  const [messageApi, contextHolder] = message.useMessage();
++  const [template, setTemplate] = useState<TemplateKey>('all');
++  const [remarkPrefix, setRemarkPrefix] = useState('');
++  const [items, setItems] = useState<TemplateItem[]>([]);
++  const [portLoading, setPortLoading] = useState(false);
++  const [realityTarget, setRealityTarget] = useState('');
++  const [realityNames, setRealityNames] = useState<string[]>([]);
++  const [scan, setScan] = useState<RealityScanResult | null>(null);
++  const [scanning, setScanning] = useState(false);
++  const [sni, setSni] = useState('www.bing.com');
++  const [creating, setCreating] = useState(false);
++
++  const randomPorts = useCallback(
++    async (list: TemplateItem[]) => {
++      setPortLoading(true);
++      const msg = await HttpUtil.post<number[]>(
++        '/panel/api/xray/relay/freePorts',
++        { count: list.length, exclude: usedPorts.join(',') },
++        { silent: true },
++      );
++      setPortLoading(false);
++      const ports = msg.success && Array.isArray(msg.obj) ? msg.obj : [];
++      setItems(
++        list.map((item, i) => ({
++          ...item,
++          port: ports[i] ?? RandomUtil.randomInteger(20000, 60000),
++        })),
++      );
++    },
++    [usedPorts],
++  );
++
++  const scanReality = useCallback(async () => {
++    setScanning(true);
++    const msg = await HttpUtil.post<RealityScanResult[]>(
++      '/panel/api/server/scanRealityTargets',
++      {},
++      { silent: true },
++    );
++    setScanning(false);
++    const results = msg.success && Array.isArray(msg.obj) ? msg.obj : [];
++    const best = results.find((r) => r.feasible) ?? null;
++    setScan(best);
++    if (best) {
++      setRealityTarget(best.target);
++      const names =
++        (best.certValid || best.certChainValid) && best.serverNames?.length
++          ? best.serverNames
++          : [best.host];
++      setRealityNames(names);
++      setSni(names[0] ?? 'www.bing.com');
++    } else {
++      messageApi.warning(t('pages.inbounds.tpl.scanFailed'));
++    }
++  }, [messageApi, t]);
++
++  useEffect(() => {
++    if (!open) return;
++    setTemplate('all');
++    setRemarkPrefix('');
++    setScan(null);
++    setRealityTarget('');
++    setRealityNames([]);
++    setSni('www.bing.com');
++    void randomPorts(ALL_KEYS.map((k) => ({ ...ITEMS[k], port: 0 })));
++    void scanReality();
++    /* eslint-disable-next-line react-hooks/exhaustive-deps */
++  }, [open]);
++
++  const onTemplateChange = (next: TemplateKey) => {
++    setTemplate(next);
++    if (next === 'anytls') {
++      setItems([]);
++      return;
++    }
++    const keys = next === 'all' ? ALL_KEYS : [next];
++    void randomPorts(keys.map((k) => ({ ...ITEMS[k], port: 0 })));
++  };
++
++  const hasReality = items.some((i) => i.key === 'vless_reality');
++  const hasSelfSigned = items.some((i) => SELF_SIGNED.includes(i.key));
++  const portConflict = (item: TemplateItem) =>
++    usedPorts.includes(item.port) || items.filter((i) => i.port === item.port).length > 1;
++  const realityOk = !hasReality || /^[^\s:/]+:\d+$/.test(realityTarget);
++  const isValid =
++    items.length > 0 &&
++    items.every((i) => i.port > 0 && i.port <= 65535 && !portConflict(i)) &&
++    realityOk &&
++    (!hasSelfSigned || sni.trim() !== '');
++
++  const buildInbound = async (item: TemplateItem): Promise<Raw> => {
++    const ctx: TemplateContext = { realityTarget, realityNames, sni: sni.trim() };
++    if (item.key === 'vless_reality') {
++      const keys = await HttpUtil.get<{ privateKey: string; publicKey: string }>(
++        '/panel/api/server/getNewX25519Cert',
++        undefined,
++        { silent: true },
++      );
++      if (!keys.success || !keys.obj) throw new Error('x25519');
++      ctx.keys = keys.obj;
++    } else {
++      const certMsg = await HttpUtil.post<SelfSignedCert>(
++        '/panel/api/xray/relay/selfSignedCert',
++        { sni: ctx.sni },
++        { silent: true },
++      );
++      if (!certMsg.success || !certMsg.obj) throw new Error(certMsg.msg || 'certificate');
++      ctx.cert = certMsg.obj;
++    }
++    return buildTemplateInbound(item.key, ctx);
++  };
++
++  const onCreate = async () => {
++    if (!isValid) return;
++    setCreating(true);
++    let created = 0;
++    try {
++      for (const item of items) {
++        try {
++          const built = await buildInbound(item);
++          const remark = remarkPrefix.trim()
++            ? `${remarkPrefix.trim()}-${item.remark}`
++            : item.remark;
++          const result = templatePayload(item, built, remark);
++          if (!result.payload) {
++            console.error('[InboundTemplateModal] validation failed', result.issues);
++            messageApi.error(`${item.label}: ${result.error}`);
++            continue;
++          }
++          const payload = result.payload;
++          const msg = await HttpUtil.post('/panel/api/inbounds/add', payload, { silentSuccess: true });
++          if (msg.success) created++;
++        } catch (e) {
++          console.error('[InboundTemplateModal]', e);
++          messageApi.error(`${item.label}: ${(e as Error).message}`);
++        }
++      }
++    } finally {
++      setCreating(false);
++    }
++    if (created > 0) {
++      messageApi.success(t('pages.inbounds.tpl.done', { count: created }));
++      onCreated();
++      onClose();
++    }
++  };
++
++  const templateOptions = [
++    { value: 'all', label: `★ ${t('pages.inbounds.tpl.all')}` },
++    { value: 'vless_reality', label: ITEMS.vless_reality.label },
++    { value: 'trojan_tls', label: `Trojan (${t('pages.inbounds.tpl.selfSigned')})` },
++    { value: 'hysteria2', label: `Hysteria2 (${t('pages.inbounds.tpl.selfSigned')})` },
++    { value: 'tuic', label: `TUIC (${t('pages.inbounds.tpl.selfSigned')})` },
++    {
++      value: 'anytls',
++      label: `AnyTLS (${t('pages.inbounds.tpl.unsupported')})`,
++      disabled: true,
++    },
++  ];
++
++  return (
++    <Modal
++      open={open}
++      title={t('pages.inbounds.tpl.title')}
++      onCancel={onClose}
++      onOk={() => void onCreate()}
++      okText={t('pages.inbounds.tpl.create')}
++      cancelText={t('close')}
++      okButtonProps={{ disabled: !isValid || portLoading }}
++      confirmLoading={creating}
++      maskClosable={false}
++      destroyOnHidden
++    >
++      {contextHolder}
++      <Form layout="vertical">
++        <Form.Item label={t('pages.inbounds.tpl.template')}>
++          <Select
++            value={template}
++            onChange={(v: TemplateKey) => onTemplateChange(v)}
++            options={templateOptions}
++          />
++        </Form.Item>
++        <Form.Item label={t('pages.inbounds.tpl.remark')}>
++          <Input
++            value={remarkPrefix}
++            placeholder="HK"
++            onChange={(e) => setRemarkPrefix(e.target.value)}
++          />
++        </Form.Item>
++
++        {items.map((item, idx) => (
++          <Form.Item
++            key={item.key}
++            label={item.label}
++            validateStatus={portConflict(item) ? 'error' : undefined}
++            help={portConflict(item) ? t('pages.inbounds.tpl.portUsed') : undefined}
++          >
++            <Space>
++              <Typography.Text>{t('pages.inbounds.port')}</Typography.Text>
++              <InputNumber
++                min={1}
++                max={65535}
++                value={item.port}
++                onChange={(v) =>
++                  setItems((prev) =>
++                    prev.map((p, i) => (i === idx ? { ...p, port: Number(v) || 0 } : p)),
++                  )
++                }
++              />
++              <Tooltip title={t('pages.inbounds.tpl.randomPort')}>
++                <Button
++                  size="small"
++                  icon={<SyncOutlined aria-hidden />}
++                  loading={portLoading}
++                  onClick={() => void randomPorts(items)}
++                />
++              </Tooltip>
++            </Space>
++          </Form.Item>
++        ))}
++
++        {hasReality && (
++          <Form.Item label={t('pages.inbounds.tpl.realityTarget')}>
++            <Space.Compact style={{ width: '100%' }}>
++              <Input
++                value={realityTarget}
++                placeholder="www.example.com:443"
++                onChange={(e) => {
++                  setRealityTarget(e.target.value.trim());
++                  setRealityNames([]);
++                  setScan(null);
++                }}
++              />
++              <Button
++                icon={<RadarChartOutlined aria-hidden />}
++                loading={scanning}
++                onClick={() => void scanReality()}
++              >
++                {t('pages.inbounds.tpl.scan')}
++              </Button>
++            </Space.Compact>
++            {scan && (
++              <Space size={4} style={{ marginTop: 6 }} wrap>
++                <Tag color="green">{t('pages.inbounds.tpl.scanBest')}</Tag>
++                <Typography.Text type="secondary">
++                  {scan.host} · {scan.latencyMs} ms · {scan.tlsVersion}
++                </Typography.Text>
++              </Space>
++            )}
++          </Form.Item>
++        )}
++
++        {hasSelfSigned && (
++          <Form.Item label={t('pages.inbounds.tpl.certSni')}>
++            <Input value={sni} onChange={(e) => setSni(e.target.value.trim())} />
++          </Form.Item>
++        )}
++
++        {template === 'anytls' && (
++          <Alert type="warning" showIcon title={t('pages.inbounds.tpl.anytlsHint')} />
++        )}
++        {items.length > 0 && template !== 'anytls' && (
++          <Alert
++            type="info"
++            showIcon
++            title={t('pages.inbounds.tpl.firewall')}
++            description={items
++              .map((i) => `${i.port}/${i.key === 'hysteria2' || i.key === 'tuic' ? 'udp' : 'tcp'}`)
++              .join(', ')}
++          />
++        )}
++        {hasSelfSigned && template !== 'anytls' && (
++          <Alert
++            type="warning"
++            showIcon
++            style={{ marginTop: 8 }}
++            title={t('pages.inbounds.tpl.selfSignedHint')}
++          />
++        )}
++      </Form>
++    </Modal>
++  );
++}
+diff --git a/frontend/src/pages/inbounds/InboundsPage.tsx b/frontend/src/pages/inbounds/InboundsPage.tsx
+index ff1d546..73f5b1d 100644
+--- a/frontend/src/pages/inbounds/InboundsPage.tsx
++++ b/frontend/src/pages/inbounds/InboundsPage.tsx
+@@ -48,6 +48,7 @@ const PromptModal = lazy(() => import('@/components/feedback/PromptModal'));
+ import { useInbounds } from './useInbounds';
+ import { InboundList } from './list';
+ import { LazyMount } from '@/components/utility';
++import InboundTemplateModal from './InboundTemplateModal';
+ const InboundFormModal = lazy(() => import('./form/InboundFormModal'));
+ const CloneInboundModal = lazy(() => import('./CloneInboundModal'));
+ const InboundInfoModal = lazy(() => import('./info/InboundInfoModal'));
+@@ -457,6 +458,13 @@ export default function InboundsPage() {
+     });
+   }, [openPrompt, refresh, t]);
+ 
++  const [templateOpen, setTemplateOpen] = useState(false);
++  const onOpenTemplate = useCallback(() => setTemplateOpen(true), []);
++  const templateUsedPorts = useMemo(
++    () => (dbInbounds || []).map((ib) => Number(ib.port)).filter((p) => p > 0),
++    [dbInbounds],
++  );
++
+   const onAddInbound = useCallback(() => {
+     setFormMode('add');
+     setFormDbInbound(null);
+@@ -797,6 +805,7 @@ export default function InboundsPage() {
+                       hasActiveNode={showNodeInfo}
+                       hosts={hosts}
+                       onAddInbound={onAddInbound}
++                      onOpenTemplate={onOpenTemplate}
+                       onGeneralAction={onGeneralAction}
+                       onRowAction={({ key, dbInbound }) =>
+                         onRowAction({ key, dbInbound: dbInbound as unknown as DBInbound })
+@@ -810,6 +819,14 @@ export default function InboundsPage() {
+           </Layout.Content>
+         </Layout>
+ 
++        <LazyMount when={templateOpen}>
++          <InboundTemplateModal
++            open={templateOpen}
++            onClose={() => setTemplateOpen(false)}
++            usedPorts={templateUsedPorts}
++            onCreated={refresh}
++          />
++        </LazyMount>
+         <LazyMount when={formOpen}>
+           <InboundFormModal
+             open={formOpen}
+diff --git a/frontend/src/pages/inbounds/list/InboundList.tsx b/frontend/src/pages/inbounds/list/InboundList.tsx
+index bad9144..b9feac0 100644
+--- a/frontend/src/pages/inbounds/list/InboundList.tsx
++++ b/frontend/src/pages/inbounds/list/InboundList.tsx
+@@ -25,6 +25,7 @@ import {
+   InfoCircleOutlined,
+   DeleteOutlined,
+   SearchOutlined,
++  ThunderboltOutlined,
+ } from '@ant-design/icons';
+ 
+ import { HttpUtil } from '@/utils';
+@@ -61,6 +62,7 @@ export default function InboundList({
+   hasActiveNode,
+   hosts,
+   onAddInbound,
++  onOpenTemplate,
+   onGeneralAction,
+   onRowAction,
+   onBulkDelete,
+@@ -230,6 +232,16 @@ export default function InboundList({
+           >
+             {!isMobile && t('pages.inbounds.addInbound')}
+           </Button>
++          {onOpenTemplate && (
++            <Button
++              type="primary"
++              onClick={onOpenTemplate}
++              icon={<ThunderboltOutlined aria-hidden />}
++              aria-label={t('pages.inbounds.tpl.title')}
++            >
++              {!isMobile && t('pages.inbounds.tpl.title')}
++            </Button>
++          )}
+           <Dropdown trigger={['click']} menu={generalActionsMenu}>
+             <Button
+               type="primary"
+diff --git a/frontend/src/pages/inbounds/list/types.ts b/frontend/src/pages/inbounds/list/types.ts
+index ab76e33..b18ccf5 100644
+--- a/frontend/src/pages/inbounds/list/types.ts
++++ b/frontend/src/pages/inbounds/list/types.ts
+@@ -80,6 +80,7 @@ export interface InboundListProps {
+   hasActiveNode: boolean;
+   hosts: HostRecord[];
+   onAddInbound: () => void;
++  onOpenTemplate?: () => void;
+   onGeneralAction: (key: GeneralAction) => void;
+   onRowAction: (action: { key: RowAction; dbInbound: DBInboundRecord }) => void;
+   onBulkDelete: (ids: number[]) => Promise<boolean>;
+diff --git a/frontend/src/pages/index/BackupModal.tsx b/frontend/src/pages/index/BackupModal.tsx
+index 473d305..3f6baa4 100644
+--- a/frontend/src/pages/index/BackupModal.tsx
++++ b/frontend/src/pages/index/BackupModal.tsx
+@@ -1,7 +1,7 @@
+ import { useState } from 'react';
+ import { useTranslation } from 'react-i18next';
+ import { Button, Checkbox, Modal } from 'antd';
+-import { DownloadOutlined, UploadOutlined } from '@ant-design/icons';
++import { DownloadOutlined, HistoryOutlined, UploadOutlined } from '@ant-design/icons';
+ 
+ import { HttpUtil, PromiseUtil } from '@/utils';
+ import './BackupModal.css';
+@@ -11,6 +11,15 @@ interface BusyEvent {
+   tip?: string;
+ }
+ 
++interface LegacyImportReport {
++  inbounds: number;
++  certsCreated: string[];
++  portsOpened: string[];
++  panelPort: number;
++  panelPath: string;
++  panelTls: boolean;
++}
++
+ interface BackupModalProps {
+   open: boolean;
+   basePath: string;
+@@ -67,6 +76,53 @@ export default function BackupModal({
+     fileInput.click();
+   }
+ 
++  // One-step import of an older panel's x-ui.db: takes the old panel address and
++  // logins, replaces missing certificate files and opens the ports, then follows the panel.
++  function importLegacyDb() {
++    const fileInput = document.createElement('input');
++    fileInput.type = 'file';
++    fileInput.accept = '.db';
++    fileInput.addEventListener('change', async (e) => {
++      const dbFile = (e.target as HTMLInputElement).files?.[0];
++      if (!dbFile) return;
++
++      const formData = new FormData();
++      formData.append('db', dbFile);
++      formData.append('keepHostSettings', 'false');
++
++      onClose();
++      onBusy({ busy: true, tip: `${t('pages.index.legacyImport')}…` });
++
++      const upload = await HttpUtil.post<LegacyImportReport>(
++        '/panel/api/server/importLegacyDB',
++        formData,
++        { headers: { 'Content-Type': 'multipart/form-data' } },
++      );
++      if (!upload?.success) {
++        onBusy({ busy: false });
++        return;
++      }
++      const r = upload.obj;
++      const port = r?.panelPort || Number(window.location.port) || 0;
++      const path = r?.panelPath || '/';
++      const scheme = r?.panelTls ? 'https' : 'http';
++      const target = `${scheme}://${window.location.hostname}${port ? `:${port}` : ''}${path}`;
++      onBusy({
++        busy: true,
++        tip: t('pages.index.legacyImportDone', {
++          inbounds: r?.inbounds ?? 0,
++          certs: r?.certsCreated?.length ?? 0,
++          ports: r?.portsOpened?.length ?? 0,
++          url: target,
++        }),
++      });
++      // The panel restarts on the imported port/path; give it time, then follow it.
++      await PromiseUtil.sleep(9000);
++      window.location.href = target;
++    });
++    fileInput.click();
++  }
++
+   return (
+     <Modal open={open} title={t('pages.index.backupTitle')} footer={null} onCancel={onClose}>
+       {isPostgres && (
+@@ -124,6 +180,21 @@ export default function BackupModal({
+           />
+         </div>
+ 
++        {!isPostgres && (
++          <div className="backup-item">
++            <div className="backup-meta">
++              <div className="backup-title">{t('pages.index.legacyImport')}</div>
++              <div className="backup-description">{t('pages.index.legacyImportDesc')}</div>
++            </div>
++            <Button
++              type="primary"
++              aria-label={t('pages.index.legacyImport')}
++              onClick={importLegacyDb}
++              icon={<HistoryOutlined aria-hidden />}
++            />
++          </div>
++        )}
++
+         <div className="backup-item">
+           <div className="backup-meta">
+             <Checkbox
+diff --git a/frontend/src/pages/index/DomainModal.tsx b/frontend/src/pages/index/DomainModal.tsx
+new file mode 100644
+index 0000000..6636643
+--- /dev/null
++++ b/frontend/src/pages/index/DomainModal.tsx
+@@ -0,0 +1,353 @@
++import { useCallback, useEffect, useRef, useState } from "react";
++import { useTranslation } from "react-i18next";
++import {
++  Alert,
++  Button,
++  Descriptions,
++  Input,
++  Modal,
++  Space,
++  Spin,
++  Tag,
++  Typography,
++} from "antd";
++import {
++  GlobalOutlined,
++  SafetyCertificateOutlined,
++  SearchOutlined,
++} from "@ant-design/icons";
++
++import { HttpUtil } from "@/utils";
++
++interface KitJob {
++  state: "" | "queued" | "running" | "ok" | "fail";
++  domain: string;
++  message: string;
++  log: string;
++  time: number;
++}
++
++interface KitDomainInfo {
++  available: boolean;
++  domain: string;
++  certSubject: string;
++  certIssuer: string;
++  certNames: string[] | null;
++  certNotAfter: number;
++  trusted: boolean;
++  serverIp: string;
++  job: KitJob;
++}
++
++interface KitDomainCheck {
++  domain: string;
++  resolved: string[];
++  serverIp: string;
++  match: boolean;
++}
++
++interface DomainModalProps {
++  open: boolean;
++  onClose: () => void;
++}
++
++// The URL the panel will answer on once it serves the given domain.
++export function panelUrlFor(domain: string): string {
++  const port = window.location.port ? `:${window.location.port}` : "";
++  const base = window.X_UI_BASE_PATH || "/";
++  return `https://${domain}${port}${base.startsWith("/") ? base : `/${base}`}`;
++}
++
++export default function DomainModal({ open, onClose }: DomainModalProps) {
++  const { t } = useTranslation();
++  const [info, setInfo] = useState<KitDomainInfo | null>(null);
++  const [domain, setDomain] = useState("");
++  const [check, setCheck] = useState<KitDomainCheck | null>(null);
++  const [checking, setChecking] = useState(false);
++  const [submitting, setSubmitting] = useState(false);
++  const [watching, setWatching] = useState(false);
++  const timer = useRef<number | undefined>(undefined);
++
++  const load = useCallback(async () => {
++    // The panel restarts at the end of a change, so failed polls are expected.
++    const msg = await HttpUtil.get<KitDomainInfo>(
++      "/panel/api/server/kitDomain",
++      undefined,
++      {
++        silent: true,
++      },
++    );
++    if (msg?.success && msg.obj) {
++      setInfo(msg.obj);
++      return msg.obj;
++    }
++    return null;
++  }, []);
++
++  useEffect(() => {
++    if (!open) return;
++    void load();
++  }, [open, load]);
++
++  // Poll while a change is queued or running.
++  useEffect(() => {
++    const state = info?.job?.state;
++    const busy = state === "queued" || state === "running";
++    if (!open || !(busy || watching)) return;
++    timer.current = window.setTimeout(async () => {
++      const next = await load();
++      const s = next?.job?.state;
++      if (s === "ok" || s === "fail") setWatching(false);
++      else if (!next) setInfo((cur) => (cur ? { ...cur } : cur)); // retry while the panel restarts
++    }, 3000);
++    return () => window.clearTimeout(timer.current);
++  }, [open, info, watching, load]);
++
++  async function runCheck() {
++    if (!domain.trim()) return;
++    setChecking(true);
++    const msg = await HttpUtil.post<KitDomainCheck>(
++      "/panel/api/server/kitDomainCheck",
++      {
++        domain: domain.trim(),
++      },
++    );
++    setChecking(false);
++    setCheck(msg?.success && msg.obj ? msg.obj : null);
++  }
++
++  async function apply() {
++    if (!check?.match) return;
++    setSubmitting(true);
++    const msg = await HttpUtil.post(
++      "/panel/api/server/kitDomain",
++      { domain: check.domain },
++      {
++        silentSuccess: true,
++      },
++    );
++    setSubmitting(false);
++    if (msg?.success) {
++      setWatching(true);
++      setInfo((cur) =>
++        cur
++          ? {
++              ...cur,
++              job: {
++                state: "queued",
++                domain: check.domain,
++                message: "",
++                log: "",
++                time: 0,
++              },
++            }
++          : cur,
++      );
++    }
++  }
++
++  const job = info?.job;
++  const busy =
++    job?.state === "queued" || job?.state === "running" || submitting;
++  const ip = check?.serverIp || info?.serverIp || "?";
++
++  let certTag = <Tag>{t("pages.index.kitDomain.certMissing")}</Tag>;
++  if (info?.certNotAfter) {
++    const date = new Date(info.certNotAfter * 1000).toLocaleDateString();
++    certTag = (
++      <Space size={4} wrap>
++        {info.trusted ? (
++          <Tag color="success">
++            {t("pages.index.kitDomain.certTrusted", {
++              issuer: info.certIssuer,
++            })}
++          </Tag>
++        ) : (
++          <Tag color="warning">{t("pages.index.kitDomain.certSelf")}</Tag>
++        )}
++        <Typography.Text type="secondary">
++          {t("pages.index.kitDomain.expires", { date })}
++        </Typography.Text>
++      </Space>
++    );
++  }
++
++  return (
++    <Modal
++      open={open}
++      title={
++        <Space>
++          <SafetyCertificateOutlined />
++          {t("pages.index.kitDomain.title")}
++        </Space>
++      }
++      footer={null}
++      onCancel={onClose}
++      width={560}
++      destroyOnHidden
++    >
++      {!info ? (
++        <div style={{ textAlign: "center", padding: 24 }}>
++          <Spin />
++        </div>
++      ) : (
++        <Space direction="vertical" size="middle" style={{ width: "100%" }}>
++          <Descriptions size="small" column={1} bordered>
++            <Descriptions.Item label={t("pages.index.kitDomain.current")}>
++              {info.domain ? (
++                <Typography.Text strong>{info.domain}</Typography.Text>
++              ) : (
++                t("pages.index.kitDomain.none")
++              )}
++            </Descriptions.Item>
++            <Descriptions.Item label={t("pages.index.kitDomain.cert")}>
++              {certTag}
++            </Descriptions.Item>
++            <Descriptions.Item label={t("pages.index.kitDomain.serverIp")}>
++              <Typography.Text copyable>{info.serverIp || "-"}</Typography.Text>
++            </Descriptions.Item>
++          </Descriptions>
++
++          {!info.available && (
++            <Alert
++              type="warning"
++              showIcon
++              title={t("pages.index.kitDomain.unavailable")}
++            />
++          )}
++
++          {job?.state === "queued" && (
++            <Alert
++              type="info"
++              showIcon
++              icon={<Spin size="small" />}
++              title={t("pages.index.kitDomain.queued")}
++            />
++          )}
++          {job?.state === "running" && (
++            <Alert
++              type="info"
++              showIcon
++              icon={<Spin size="small" />}
++              title={t("pages.index.kitDomain.running", { domain: job.domain })}
++            />
++          )}
++          {job?.state === "ok" && (
++            <Alert
++              type="success"
++              showIcon
++              title={t("pages.index.kitDomain.ok", { domain: job.domain })}
++              description={
++                <Space direction="vertical" size={4}>
++                  <Typography.Text copyable code>
++                    {panelUrlFor(job.domain)}
++                  </Typography.Text>
++                  <Button
++                    type="primary"
++                    size="small"
++                    href={panelUrlFor(job.domain)}
++                    icon={<GlobalOutlined />}
++                  >
++                    {t("pages.index.kitDomain.open")}
++                  </Button>
++                </Space>
++              }
++            />
++          )}
++          {job?.state === "fail" && (
++            <Alert
++              type="error"
++              showIcon
++              title={t("pages.index.kitDomain.fail", { msg: job.message })}
++            />
++          )}
++          {job?.log && (job.state === "ok" || job.state === "fail") && (
++            <details>
++              <summary>{t("pages.index.kitDomain.log")}</summary>
++              <pre
++                style={{
++                  maxHeight: 200,
++                  overflow: "auto",
++                  fontSize: 12,
++                  whiteSpace: "pre-wrap",
++                }}
++              >
++                {job.log}
++              </pre>
++            </details>
++          )}
++
++          <div>
++            <Typography.Text strong>
++              {t("pages.index.kitDomain.newDomain")}
++            </Typography.Text>
++            <Space.Compact style={{ width: "100%", marginTop: 6 }}>
++              <Input
++                value={domain}
++                disabled={busy || !info.available}
++                placeholder={t("pages.index.kitDomain.placeholder")}
++                prefix={<GlobalOutlined />}
++                onChange={(e) => {
++                  setDomain(e.target.value);
++                  setCheck(null);
++                }}
++                onPressEnter={runCheck}
++              />
++              <Button
++                icon={<SearchOutlined />}
++                loading={checking}
++                disabled={busy || !info.available || !domain.trim()}
++                onClick={runCheck}
++              >
++                {t("pages.index.kitDomain.check")}
++              </Button>
++            </Space.Compact>
++          </div>
++
++          {check && (
++            <Alert
++              type={check.match ? "success" : "warning"}
++              showIcon
++              title={
++                check.match
++                  ? t("pages.index.kitDomain.match", {
++                      domain: check.domain,
++                      ip,
++                    })
++                  : check.resolved.length
++                    ? t("pages.index.kitDomain.mismatch", {
++                        domain: check.domain,
++                        resolved: check.resolved.join(", "),
++                        ip,
++                      })
++                    : t("pages.index.kitDomain.unresolved", {
++                        domain: check.domain,
++                        ip,
++                      })
++              }
++            />
++          )}
++
++          <Button
++            type="primary"
++            block
++            icon={<SafetyCertificateOutlined />}
++            disabled={!check?.match || busy}
++            loading={busy}
++            onClick={apply}
++          >
++            {t("pages.index.kitDomain.apply")}
++          </Button>
++          <Typography.Paragraph
++            type="secondary"
++            style={{ marginBottom: 0, fontSize: 12 }}
++          >
++            {t("pages.index.kitDomain.applyHint")}
++            <br />
++            {t("pages.index.kitDomain.note")}
++          </Typography.Paragraph>
++        </Space>
++      )}
++    </Modal>
++  );
++}
+diff --git a/frontend/src/pages/index/IndexPage.tsx b/frontend/src/pages/index/IndexPage.tsx
+index c6d4fef..2d3cbd6 100644
+--- a/frontend/src/pages/index/IndexPage.tsx
++++ b/frontend/src/pages/index/IndexPage.tsx
+@@ -35,6 +35,7 @@ const JsonEditor = lazy(() => import('@/components/form/JsonEditor'));
+ const PanelUpdateModal = lazy(() => import('./PanelUpdateModal'));
+ const LogModal = lazy(() => import('./LogModal'));
+ const BackupModal = lazy(() => import('./BackupModal'));
++const DomainModal = lazy(() => import('./DomainModal'));
+ const SystemHistoryModal = lazy(() => import('./SystemHistoryModal'));
+ const XrayMetricsModal = lazy(() => import('./XrayMetricsModal'));
+ const XrayLogModal = lazy(() => import('./XrayLogModal'));
+@@ -65,6 +66,7 @@ export default function IndexPage() {
+   const [showIp, setShowIp] = useState(false);
+   const [logsOpen, setLogsOpen] = useState(false);
+   const [backupOpen, setBackupOpen] = useState(false);
++  const [domainOpen, setDomainOpen] = useState(false);
+   const [panelUpdateOpen, setPanelUpdateOpen] = useState(false);
+   const [sysHistoryOpen, setSysHistoryOpen] = useState(false);
+   const [xrayMetricsOpen, setXrayMetricsOpen] = useState(false);
+@@ -208,6 +210,7 @@ export default function IndexPage() {
+                     onOpenAmneziaWGLogs={() => setAmneziawgLogsOpen(true)}
+                     onOpenConfig={openConfig}
+                     onOpenBackup={() => setBackupOpen(true)}
++                    onOpenDomain={() => setDomainOpen(true)}
+                     onOpenSystemHistory={() => setSysHistoryOpen(true)}
+                     onOpenXrayMetrics={() => setXrayMetricsOpen(true)}
+                     onOpenPanelUpdate={() => setPanelUpdateOpen(true)}
+@@ -327,6 +330,9 @@ export default function IndexPage() {
+             onBusy={setBusy}
+           />
+         </LazyMount>
++        <LazyMount when={domainOpen}>
++          <DomainModal open={domainOpen} onClose={() => setDomainOpen(false)} />
++        </LazyMount>
+         <LazyMount when={sysHistoryOpen}>
+           <SystemHistoryModal
+             open={sysHistoryOpen}
+diff --git a/frontend/src/pages/index/OverviewActionBar.tsx b/frontend/src/pages/index/OverviewActionBar.tsx
+index 900ce1e..ebec038 100644
+--- a/frontend/src/pages/index/OverviewActionBar.tsx
++++ b/frontend/src/pages/index/OverviewActionBar.tsx
+@@ -13,6 +13,7 @@ import {
+   FileTextOutlined,
+   PoweroffOutlined,
+   ReloadOutlined,
++  SafetyCertificateOutlined,
+ } from '@ant-design/icons';
+ 
+ import { formatPanelVersion } from '@/lib/panel-version';
+@@ -33,6 +34,7 @@ interface OverviewActionBarProps {
+   onOpenAmneziaWGLogs: () => void;
+   onOpenConfig: () => void;
+   onOpenBackup: () => void;
++  onOpenDomain: () => void;
+   onOpenSystemHistory: () => void;
+   onOpenXrayMetrics: () => void;
+   onOpenPanelUpdate: () => void;
+@@ -67,6 +69,7 @@ export default function OverviewActionBar({
+   onOpenAmneziaWGLogs,
+   onOpenConfig,
+   onOpenBackup,
++  onOpenDomain,
+   onOpenSystemHistory,
+   onOpenXrayMetrics,
+   onOpenPanelUpdate,
+@@ -132,6 +135,12 @@ export default function OverviewActionBar({
+         text: t('pages.index.backupTitle'),
+         onClick: onOpenBackup,
+       },
++      {
++        key: 'domain',
++        icon: <SafetyCertificateOutlined aria-hidden />,
++        text: t('pages.index.kitDomainBtn'),
++        onClick: onOpenDomain,
++      },
+     ],
+     [
+       {
+diff --git a/frontend/src/pages/xray/outbounds/OutboundsTab.tsx b/frontend/src/pages/xray/outbounds/OutboundsTab.tsx
+index b53a86e..0825ccd 100644
+--- a/frontend/src/pages/xray/outbounds/OutboundsTab.tsx
++++ b/frontend/src/pages/xray/outbounds/OutboundsTab.tsx
+@@ -35,6 +35,7 @@ import {
+   WarningOutlined,
+   ExportOutlined,
+   ImportOutlined,
++  BranchesOutlined,
+ } from '@ant-design/icons';
+ 
+ import { isOutboundProtocol } from '@/schemas/primitives';
+@@ -44,6 +45,7 @@ import PromptModal from '@/components/feedback/PromptModal';
+ import TextModal from '@/components/feedback/TextModal';
+ 
+ import OutboundFormModal from './OutboundFormModal';
++import RelayModal from './RelayModal';
+ import { propagateOutboundTagRename } from '../basics/helpers';
+ import { planOutboundDeletion, applyOutboundDeletion } from '../reference-cleanup';
+ import DeletionImpactList from '../DeletionImpactList';
+@@ -110,7 +112,7 @@ export default function OutboundsTab({
+   outboundTestStates,
+   subscriptionTestStates,
+   testingAll,
+-  inboundTags: _inboundTags,
++  inboundTags,
+   subscriptionOutbounds,
+   subscriptionOutboundTags,
+   isMobile,
+@@ -291,6 +293,7 @@ export default function OutboundsTab({
+   }
+ 
+   const [importOpen, setImportOpen] = useState(false);
++  const [relayOpen, setRelayOpen] = useState(false);
+   const [exportOpen, setExportOpen] = useState(false);
+   const [exportContent, setExportContent] = useState('');
+ 
+@@ -551,6 +554,13 @@ export default function OutboundsTab({
+     <>
+       {modalContextHolder}
+       {messageContextHolder}
++      <RelayModal
++        open={relayOpen}
++        onClose={() => setRelayOpen(false)}
++        templateSettings={templateSettings}
++        inboundTags={inboundTags}
++        onDone={() => onRefreshXrayData?.()}
++      />
+       <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
+         <Row gutter={[12, 12]} align="middle" justify="space-between">
+           <Col xs={24} sm={12}>
+@@ -558,6 +568,13 @@ export default function OutboundsTab({
+               <Button type="primary" icon={<PlusOutlined aria-hidden />} onClick={openAdd}>
+                 {!isMobile && t('pages.xray.Outbounds')}
+               </Button>
++              <Button
++                type="primary"
++                icon={<BranchesOutlined aria-hidden />}
++                onClick={() => setRelayOpen(true)}
++              >
++                {!isMobile && t('pages.xray.relay.title')}
++              </Button>
+               <Button icon={<CloudOutlined aria-hidden />} onClick={openSubManager}>
+                 {t('pages.xray.outboundSub.manage')}
+               </Button>
+diff --git a/frontend/src/pages/xray/outbounds/RelayModal.tsx b/frontend/src/pages/xray/outbounds/RelayModal.tsx
+new file mode 100644
+index 0000000..ec98bd2
+--- /dev/null
++++ b/frontend/src/pages/xray/outbounds/RelayModal.tsx
+@@ -0,0 +1,443 @@
++import { useEffect, useMemo, useRef, useState } from 'react';
++import { useTranslation } from 'react-i18next';
++import { Alert, Button, Form, Input, message, Modal, Select, Space, Tag, Typography } from 'antd';
++import { SafetyCertificateOutlined, ThunderboltOutlined } from '@ant-design/icons';
++
++import { HttpUtil } from '@/utils';
++import { parseOutboundLink } from '@/lib/xray/outbound-link-parser';
++import { fetchXrayConfig } from '@/hooks/useXraySetting';
++import type { XraySettingsValue } from '@/hooks/useXraySetting';
++
++type Raw = Record<string, unknown>;
++
++interface PeerCertInfo {
++  sha256: string;
++  subject: string;
++  issuer: string;
++  dnsNames: string;
++  notAfter: number;
++  valid: boolean;
++  verifyErr: string;
++}
++
++interface RelayTestResult {
++  success: boolean;
++  delay: number;
++  error?: string;
++}
++
++interface RelayModalProps {
++  open: boolean;
++  onClose: () => void;
++  templateSettings: XraySettingsValue | null;
++  inboundTags: string[];
++  onDone: () => void;
++}
++
++const asRecord = (v: unknown): Raw | null =>
++  v && typeof v === 'object' && !Array.isArray(v) ? (v as Raw) : null;
++
++export function relayServer(outbound: Raw): { address: string; port: number } | null {
++  const st = asRecord(outbound.settings);
++  if (!st) return null;
++  if (typeof st.address === 'string' && st.address) {
++    return { address: st.address, port: Number(st.port) || 0 };
++  }
++  for (const key of ['vnext', 'servers']) {
++    const list = st[key];
++    if (Array.isArray(list) && list.length > 0) {
++      const first = asRecord(list[0]);
++      if (first && typeof first.address === 'string') {
++        return { address: first.address, port: Number(first.port) || 0 };
++      }
++    }
++  }
++  return null;
++}
++
++// Xray-core dropped allowInsecure, so the parser ignores it; such links need a pin instead.
++export function linkSkipsCertCheck(link: string): boolean {
++  return /[?&](allowInsecure|insecure)=(1|true)(?=&|#|$)/i.test(link);
++}
++
++export function isPureInboundRule(rule: Raw): boolean {
++  if (!Array.isArray(rule.inboundTag) || typeof rule.outboundTag !== 'string') return false;
++  if (!rule.outboundTag || rule.balancerTag) return false;
++  return Object.keys(rule).every((k) => ['type', 'inboundTag', 'outboundTag', 'ruleTag'].includes(k));
++}
++
++// Adds the outbound and routes the chosen inbounds to it, after the api/blocked
++// rules so ad and private-IP blocking still apply first.
++export function applyRelay(config: Raw, outbound: Raw, inboundTags: string[]): Raw {
++  const next = JSON.parse(JSON.stringify(config)) as Raw;
++  const outbounds = Array.isArray(next.outbounds) ? (next.outbounds as Raw[]) : [];
++  outbounds.push(outbound);
++  next.outbounds = outbounds;
++  const routing = asRecord(next.routing) ?? {};
++  const rules: Raw[] = [];
++  const current = Array.isArray(routing.rules) ? (routing.rules as Raw[]) : [];
++  for (const r of current) {
++    if (isPureInboundRule(r)) {
++      const rest = (r.inboundTag as string[]).filter((tag) => !inboundTags.includes(tag));
++      if (rest.length === 0) continue;
++      rules.push({ ...r, inboundTag: rest });
++    } else {
++      rules.push(r);
++    }
++  }
++  let pos = 0;
++  rules.forEach((r, i) => {
++    if (r.outboundTag === 'api' || r.outboundTag === 'blocked') pos = i + 1;
++  });
++  rules.splice(pos, 0, { type: 'field', inboundTag: inboundTags, outboundTag: outbound.tag });
++  routing.rules = rules;
++  next.routing = routing;
++  return next;
++}
++
++function withPin(outbound: Raw, pin: string): Raw {
++  const next = JSON.parse(JSON.stringify(outbound)) as Raw;
++  const tls = asRecord(asRecord(next.streamSettings)?.tlsSettings);
++  if (tls) tls.pinnedPeerCertSha256 = pin;
++  return next;
++}
++
++function delayColor(d: number): string {
++  if (d < 0) return 'red';
++  if (d < 300) return 'green';
++  if (d < 800) return 'orange';
++  return 'volcano';
++}
++
++export default function RelayModal({
++  open,
++  onClose,
++  templateSettings,
++  inboundTags,
++  onDone,
++}: RelayModalProps) {
++  const { t } = useTranslation();
++  const [messageApi, contextHolder] = message.useMessage();
++  const [link, setLink] = useState('');
++  const [outbound, setOutbound] = useState<Raw | null>(null);
++  const [tag, setTag] = useState('');
++  const [selected, setSelected] = useState<string[]>([]);
++  const [insecure, setInsecure] = useState(false);
++  const [cert, setCert] = useState<PeerCertInfo | null>(null);
++  const [certLoading, setCertLoading] = useState(false);
++  const [certError, setCertError] = useState('');
++  const [test, setTest] = useState<RelayTestResult | null>(null);
++  const [testing, setTesting] = useState(false);
++  const [saving, setSaving] = useState(false);
++  const parsedLinkRef = useRef('');
++
++  const config = templateSettings as unknown as Raw | null;
++
++  const existingTags = useMemo(() => {
++    const list = Array.isArray(config?.outbounds) ? (config.outbounds as unknown[]) : [];
++    return list
++      .map((o) => asRecord(o)?.tag)
++      .filter((v): v is string => typeof v === 'string' && v !== '');
++  }, [config]);
++
++  const routedInbounds = useMemo(() => {
++    const map: Record<string, string> = {};
++    const routing = asRecord(config?.routing);
++    const rules = Array.isArray(routing?.rules) ? (routing.rules as unknown[]) : [];
++    for (const item of rules) {
++      const r = asRecord(item);
++      if (!r || !isPureInboundRule(r)) continue;
++      for (const inTag of r.inboundTag as string[]) {
++        if (!map[inTag]) map[inTag] = r.outboundTag as string;
++      }
++    }
++    return map;
++  }, [config]);
++
++  useEffect(() => {
++    if (!open) return;
++    setLink('');
++    setOutbound(null);
++    setTag('');
++    setSelected([]);
++    setInsecure(false);
++    setCert(null);
++    setCertError('');
++    setTest(null);
++    parsedLinkRef.current = '';
++  }, [open]);
++
++  const stream = asRecord(outbound?.streamSettings);
++  const tls = stream?.security === 'tls' ? asRecord(stream.tlsSettings) : null;
++  const isUdp = outbound?.protocol === 'hysteria';
++  const pin = typeof tls?.pinnedPeerCertSha256 === 'string' ? tls.pinnedPeerCertSha256 : '';
++  const duplicateTag = tag !== '' && existingTags.includes(tag);
++  const certOk = !insecure || !!cert?.valid || pin !== '';
++  const isValid =
++    !!outbound && tag !== '' && !duplicateTag && selected.length > 0 && certOk && !certLoading;
++  const server = outbound ? relayServer(outbound) : null;
++  const movedInbounds = selected
++    .filter((inTag) => routedInbounds[inTag] && routedInbounds[inTag] !== tag)
++    .map((inTag) => `${inTag} → ${routedInbounds[inTag]}`);
++
++  const fetchCert = async (target: Raw) => {
++    const srv = relayServer(target);
++    const tlsSettings = asRecord(asRecord(target.streamSettings)?.tlsSettings);
++    if (!srv || !tlsSettings) return;
++    setCertLoading(true);
++    setCertError('');
++    setTest(null);
++    const alpn = Array.isArray(tlsSettings.alpn) ? (tlsSettings.alpn as string[]).join(',') : '';
++    const msg = await HttpUtil.post<PeerCertInfo>(
++      '/panel/api/xray/relay/peerCert',
++      {
++        address: srv.address,
++        port: srv.port,
++        sni: typeof tlsSettings.serverName === 'string' ? tlsSettings.serverName : '',
++        alpn,
++      },
++      { silent: true },
++    );
++    setCertLoading(false);
++    if (msg.success && msg.obj) {
++      const info = msg.obj;
++      setCert(info);
++      // A trusted certificate needs no pin, so the relay survives the server renewing it.
++      setOutbound((prev) => (prev ? withPin(prev, info.valid ? '' : info.sha256) : prev));
++    } else {
++      setCert(null);
++      setCertError(msg.msg || t('pages.xray.relay.fail'));
++    }
++  };
++
++  const parseLink = (value: string) => {
++    const first = value.trim().split(/\s+/)[0] ?? '';
++    if (first === parsedLinkRef.current) return;
++    parsedLinkRef.current = first;
++    setCert(null);
++    setCertError('');
++    setTest(null);
++    const parsed = first ? parseOutboundLink(first) : null;
++    setOutbound(parsed);
++    if (!parsed) {
++      setInsecure(false);
++      return;
++    }
++    let base = String(parsed.tag ?? '').replace(/\s+/g, '-');
++    if (!base) base = `relay-${String(parsed.protocol ?? 'out')}`;
++    let candidate = base;
++    for (let i = 2; existingTags.includes(candidate); i++) candidate = `${base}-${i}`;
++    setTag(candidate);
++    const parsedStream = asRecord(parsed.streamSettings);
++    const parsedTls = parsedStream?.security === 'tls' ? asRecord(parsedStream.tlsSettings) : null;
++    const hasPin =
++      typeof parsedTls?.pinnedPeerCertSha256 === 'string' && parsedTls.pinnedPeerCertSha256 !== '';
++    const skips = !!parsedTls && linkSkipsCertCheck(first) && !hasPin;
++    setInsecure(skips);
++    if (skips && parsed.protocol !== 'hysteria') void fetchCert(parsed);
++  };
++
++  const buildOutbound = (): Raw | null => (outbound ? { ...outbound, tag } : null);
++
++  const runTest = async (): Promise<RelayTestResult | null> => {
++    const ob = buildOutbound();
++    if (!ob) return null;
++    setTesting(true);
++    const msg = await HttpUtil.post<RelayTestResult>(
++      '/panel/api/xray/testOutbound',
++      { outbound: JSON.stringify(ob), mode: 'http' },
++      { silent: true },
++    );
++    setTesting(false);
++    const result: RelayTestResult =
++      msg.success && msg.obj
++        ? msg.obj
++        : { success: false, delay: -1, error: msg.msg || t('pages.xray.relay.fail') };
++    setTest(result);
++    return result;
++  };
++
++  const onOk = async () => {
++    const ob = buildOutbound();
++    if (!isValid || !ob || !config) return;
++    setSaving(true);
++    try {
++      const result = await runTest();
++      // A config Xray rejects would stop the whole core (every inbound) after the save.
++      if (result && !result.success && (result.error ?? '').startsWith('Xray process exited')) {
++        messageApi.error(t('pages.xray.relay.configRejected'));
++        return;
++      }
++      let testUrl = '';
++      try {
++        testUrl = (await fetchXrayConfig()).outboundTestUrl ?? '';
++      } catch {
++        messageApi.error(t('pages.xray.relay.fail'));
++        return;
++      }
++      const next = applyRelay(config, ob, selected);
++      const msg = await HttpUtil.post('/panel/api/xray/update', {
++        xraySetting: JSON.stringify(next, null, 2),
++        outboundTestUrl: testUrl,
++      });
++      if (!msg.success) return;
++      if (result && !result.success) messageApi.warning(t('pages.xray.relay.addedButFailed'));
++      else messageApi.success(t('pages.xray.relay.added'));
++      onDone();
++      onClose();
++    } finally {
++      setSaving(false);
++    }
++  };
++
++  return (
++    <Modal
++      open={open}
++      title={t('pages.xray.relay.title')}
++      onCancel={onClose}
++      onOk={() => void onOk()}
++      okText={t('pages.xray.relay.add')}
++      cancelText={t('close')}
++      okButtonProps={{ disabled: !isValid }}
++      confirmLoading={saving}
++      maskClosable={false}
++      destroyOnHidden
++    >
++      {contextHolder}
++      <Alert type="info" showIcon title={t('pages.xray.relay.desc')} style={{ marginBottom: 12 }} />
++      <Form layout="vertical">
++        <Form.Item label={t('pages.xray.relay.link')}>
++          <Input.TextArea
++            value={link}
++            autoSize={{ minRows: 3, maxRows: 6 }}
++            placeholder="vless:// vmess:// trojan:// ss:// hysteria2://"
++            onChange={(e) => {
++              setLink(e.target.value);
++              parseLink(e.target.value);
++            }}
++          />
++          {link.trim() !== '' && !outbound && (
++            <Typography.Text type="danger">{t('pages.xray.relay.badLink')}</Typography.Text>
++          )}
++          {outbound && (
++            <Space size={4} wrap style={{ marginTop: 6 }}>
++              <Tag color="purple">{String(outbound.protocol ?? '')}</Tag>
++              {typeof stream?.network === 'string' && <Tag color="blue">{stream.network}</Tag>}
++              {typeof stream?.security === 'string' && stream.security !== 'none' && (
++                <Tag color="green">{stream.security}</Tag>
++              )}
++              {server && (
++                <Typography.Text>
++                  {server.address}:{server.port}
++                </Typography.Text>
++              )}
++            </Space>
++          )}
++        </Form.Item>
++
++        {tls && (
++          <Form.Item label={t('pages.xray.relay.cert')}>
++            {insecure && (
++              <Alert
++                type="warning"
++                showIcon
++                style={{ marginBottom: 6 }}
++                title={t(isUdp ? 'pages.xray.relay.insecureUdpHint' : 'pages.xray.relay.insecureHint')}
++              />
++            )}
++            <Space wrap>
++              {!isUdp && (
++                <Button
++                  size="small"
++                  icon={<SafetyCertificateOutlined aria-hidden />}
++                  loading={certLoading}
++                  onClick={() => outbound && void fetchCert(outbound)}
++                >
++                  {t('pages.xray.relay.fetchCert')}
++                </Button>
++              )}
++              {cert && (
++                <Tag color={cert.valid ? 'green' : 'orange'}>
++                  {t(cert.valid ? 'pages.xray.relay.certValid' : 'pages.xray.relay.certPinned')}
++                </Tag>
++              )}
++            </Space>
++            <Input
++              style={{ marginTop: 6 }}
++              prefix="SHA256"
++              placeholder={t('pages.xray.relay.pinPlaceholder')}
++              value={pin}
++              onChange={(e) =>
++                setOutbound((prev) => (prev ? withPin(prev, e.target.value.trim()) : prev))
++              }
++            />
++            {cert && (
++              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
++                {cert.dnsNames || cert.subject} · {t('pages.xray.relay.certExpire')}{' '}
++                {new Date(cert.notAfter).toLocaleDateString()}
++              </Typography.Text>
++            )}
++            {certError && (
++              <div>
++                <Typography.Text type="danger">{certError}</Typography.Text>
++              </div>
++            )}
++          </Form.Item>
++        )}
++
++        <Form.Item
++          label={t('pages.xray.outbound.tag')}
++          validateStatus={duplicateTag ? 'warning' : undefined}
++          help={duplicateTag ? t('pages.xray.relay.dupTag') : undefined}
++        >
++          <Input value={tag} placeholder="relay-us" onChange={(e) => setTag(e.target.value.trim())} />
++        </Form.Item>
++
++        <Form.Item
++          label={t('pages.xray.relay.inbounds')}
++          help={
++            movedInbounds.length > 0
++              ? `${t('pages.xray.relay.replaceHint')} ${movedInbounds.join(', ')}`
++              : undefined
++          }
++        >
++          <Select
++            mode="multiple"
++            value={selected}
++            onChange={(v: string[]) => setSelected(v)}
++            placeholder={t('pages.xray.relay.inboundsHint')}
++            options={inboundTags
++              .filter((inTag) => inTag && inTag !== 'api')
++              .map((inTag) => ({ label: inTag, value: inTag }))}
++          />
++        </Form.Item>
++
++        <Form.Item label={t('pages.xray.relay.test')}>
++          <Space wrap>
++            <Button
++              icon={<ThunderboltOutlined aria-hidden />}
++              loading={testing}
++              disabled={!outbound}
++              onClick={() => void runTest()}
++            >
++              {t('pages.xray.relay.testNow')}
++            </Button>
++            {test &&
++              (test.success ? (
++                <Tag color={delayColor(test.delay)}>{test.delay} ms</Tag>
++              ) : (
++                <Tag color="red">{t('pages.xray.relay.fail')}</Tag>
++              ))}
++          </Space>
++          {test && !test.success && test.error && (
++            <div>
++              <Typography.Text type="danger" style={{ wordBreak: 'break-all' }}>
++                {test.error}
++              </Typography.Text>
++            </div>
++          )}
++        </Form.Item>
++      </Form>
++    </Modal>
++  );
++}
+diff --git a/frontend/src/test/overview-update-tag-keyboard.test.tsx b/frontend/src/test/overview-update-tag-keyboard.test.tsx
+index 93ee645..ecdae86 100644
+--- a/frontend/src/test/overview-update-tag-keyboard.test.tsx
++++ b/frontend/src/test/overview-update-tag-keyboard.test.tsx
+@@ -28,6 +28,7 @@ describe('OverviewActionBar update tag', () => {
+         onOpenAmneziaWGLogs={noop}
+         onOpenConfig={noop}
+         onOpenBackup={noop}
++        onOpenDomain={noop}
+         onOpenSystemHistory={noop}
+         onOpenXrayMetrics={noop}
+         onOpenPanelUpdate={onOpenPanelUpdate}
+diff --git a/internal/database/db.go b/internal/database/db.go
+index 3656936..fb31122 100644
+--- a/internal/database/db.go
++++ b/internal/database/db.go
+@@ -1737,6 +1737,10 @@ func runSeeders(isUsersEmpty bool) error {
+ 		return err
+ 	}
+ 
++	if err := normalizeInboundPinnedPeerCertStrings(); err != nil {
++		return err
++	}
++
+ 	// Idempotent, not seeder-gated: bad values can re-enter via a restored
+ 	// backup, so re-check on every start.
+ 	return normalizeSettingPaths()
+diff --git a/internal/database/relay_compat.go b/internal/database/relay_compat.go
+new file mode 100644
+index 0000000..8bc97af
+--- /dev/null
++++ b/internal/database/relay_compat.go
+@@ -0,0 +1,52 @@
++package database
++
++import (
++	"encoding/json"
++	"log"
++	"strings"
++
++	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
++)
++
++// normalizeInboundPinnedPeerCertStrings converts tlsSettings.settings.pinnedPeerCertSha256
++// stored as a comma separated string (written by patched 2.x panels) into the
++// []string shape v3 expects. Idempotent, so it runs on every start and also
++// fixes values that come back through a restored backup.
++func normalizeInboundPinnedPeerCertStrings() error {
++	var inbounds []model.Inbound
++	if err := db.Select("id", "stream_settings").Find(&inbounds).Error; err != nil {
++		return err
++	}
++	for _, inbound := range inbounds {
++		if !strings.Contains(inbound.StreamSettings, "pinnedPeerCertSha256") {
++			continue
++		}
++		var stream map[string]any
++		if err := json.Unmarshal([]byte(inbound.StreamSettings), &stream); err != nil {
++			continue
++		}
++		tls, _ := stream["tlsSettings"].(map[string]any)
++		settings, _ := tls["settings"].(map[string]any)
++		raw, ok := settings["pinnedPeerCertSha256"].(string)
++		if !ok {
++			continue
++		}
++		pins := []string{}
++		for _, p := range strings.Split(raw, ",") {
++			if p = strings.TrimSpace(p); p != "" {
++				pins = append(pins, p)
++			}
++		}
++		settings["pinnedPeerCertSha256"] = pins
++		out, err := json.MarshalIndent(stream, "", "  ")
++		if err != nil {
++			continue
++		}
++		if err := db.Model(&model.Inbound{}).Where("id = ?", inbound.Id).
++			Update("stream_settings", string(out)).Error; err != nil {
++			return err
++		}
++		log.Printf("PinnedPeerCertFix: converted pin string to list for inbound %d", inbound.Id)
++	}
++	return nil
++}
+diff --git a/internal/sub/service.go b/internal/sub/service.go
+index b2aaaea..d5d866f 100644
+--- a/internal/sub/service.go
++++ b/internal/sub/service.go
+@@ -982,6 +982,11 @@ func (s *SubService) genTuicLink(inbound *model.Inbound, email string) string {
+ 		params["udp_relay_mode"] = inst.UDPRelayMode
+ 	}
+ 	params["allow_insecure"] = "0"
++	// Self-signed certs from the protocol templates cannot be verified, and TUIC
++	// links have no pin parameter, so those links must skip verification.
++	if strings.Contains(inst.Certificate, "/certs/selfsigned-") {
++		params["allow_insecure"] = "1"
++	}
+ 
+ 	stream := unmarshalStreamSettings(inbound.StreamSettings)
+ 	externalProxies, _ := stream["externalProxy"].([]any)
+diff --git a/internal/web/controller/inbound.go b/internal/web/controller/inbound.go
+index 7db982a..b5e6e41 100644
+--- a/internal/web/controller/inbound.go
++++ b/internal/web/controller/inbound.go
+@@ -189,6 +189,9 @@ func (a *InboundController) addInbound(c *gin.Context) {
+ 		return
+ 	}
+ 	jsonMsgObj(c, I18nWeb(c, "pages.inbounds.toasts.inboundCreateSuccess"), inbound, nil)
++	if inbound != nil && inbound.NodeID == nil {
++		go service.OpenFirewallPort(inbound.Listen, inbound.Port, string(inbound.Protocol))
++	}
+ 	if needRestart {
+ 		a.xrayService.SetToNeedRestart()
+ 	}
+@@ -269,6 +272,9 @@ func (a *InboundController) updateInbound(c *gin.Context) {
+ 		return
+ 	}
+ 	jsonMsgObj(c, I18nWeb(c, "pages.inbounds.toasts.inboundUpdateSuccess"), inbound, nil)
++	if inbound != nil && inbound.NodeID == nil {
++		go service.OpenFirewallPort(inbound.Listen, inbound.Port, string(inbound.Protocol))
++	}
+ 	if needRestart {
+ 		a.xrayService.SetToNeedRestart()
+ 	}
+diff --git a/internal/web/controller/kit_domain.go b/internal/web/controller/kit_domain.go
+new file mode 100644
+index 0000000..4295325
+--- /dev/null
++++ b/internal/web/controller/kit_domain.go
+@@ -0,0 +1,48 @@
++package controller
++
++import (
++	"errors"
++
++	"github.com/gin-gonic/gin"
++
++	"github.com/mhsanaei/3x-ui/v3/internal/web/service"
++)
++
++// kitFail reports a failure with the error text alone as the message.
++func kitFail(c *gin.Context, err error) { jsonMsg(c, err.Error(), errors.New("")) }
++
++func (a *ServerController) kitServerIP() string {
++	if st := a.serverService.CurrentStatus(); st != nil {
++		return st.PublicIP.IPv4
++	}
++	return ""
++}
++
++// getKitDomain returns the panel domain, its certificate and the last change job.
++func (a *ServerController) getKitDomain(c *gin.Context) {
++	jsonObj(c, (&service.KitDomainService{}).Info(a.kitServerIP()), nil)
++}
++
++// checkKitDomain resolves a domain and tells whether it points at this server.
++func (a *ServerController) checkKitDomain(c *gin.Context) {
++	res, err := (&service.KitDomainService{}).Check(c.PostForm("domain"), a.kitServerIP())
++	if err != nil {
++		kitFail(c, err)
++		return
++	}
++	jsonObj(c, res, nil)
++}
++
++// setKitDomain queues a domain change for the x-ui-kit root helper.
++func (a *ServerController) setKitDomain(c *gin.Context) {
++	domain := c.PostForm("domain")
++	if domain == "" {
++		kitFail(c, errors.New("请输入域名"))
++		return
++	}
++	if err := (&service.KitDomainService{}).Submit(domain); err != nil {
++		kitFail(c, err)
++		return
++	}
++	jsonMsg(c, "已提交", nil)
++}
+diff --git a/internal/web/controller/legacy_import.go b/internal/web/controller/legacy_import.go
+new file mode 100644
+index 0000000..a111573
+--- /dev/null
++++ b/internal/web/controller/legacy_import.go
+@@ -0,0 +1,35 @@
++package controller
++
++import (
++	"time"
++
++	"github.com/gin-gonic/gin"
++
++	"github.com/mhsanaei/3x-ui/v3/internal/logger"
++	"github.com/mhsanaei/3x-ui/v3/internal/web/service"
++)
++
++// importLegacyDB imports a database from an older panel and makes it run on this
++// machine in one step: the regular import (with its 2.x data migration) taking the
++// old panel's address and logins, then missing certificate files are replaced and
++// the inbound, panel and subscription ports are allowed in the host firewall.
++func (a *ServerController) importLegacyDB(c *gin.Context) {
++	file, _, err := c.Request.FormFile("db")
++	if err != nil {
++		jsonMsg(c, I18nWeb(c, "pages.index.readDatabaseError"), err)
++		return
++	}
++	defer file.Close()
++	keepHostSettings := c.Request.FormValue("keepHostSettings") == "true"
++	if err := a.serverService.ImportDB(file, keepHostSettings); err != nil {
++		jsonMsg(c, I18nWeb(c, "pages.index.importDatabaseError"), err)
++		return
++	}
++	report, err := (&service.RelayService{}).RepairAfterImport()
++	if err != nil {
++		logger.Warningf("legacy import: repair failed: %v", err)
++		report = &service.LegacyImportReport{}
++	}
++	_ = a.panelService.RestartPanel(3 * time.Second)
++	jsonObj(c, report, nil)
++}
+diff --git a/internal/web/controller/relay.go b/internal/web/controller/relay.go
+new file mode 100644
+index 0000000..2e76bb7
+--- /dev/null
++++ b/internal/web/controller/relay.go
+@@ -0,0 +1,56 @@
++package controller
++
++import (
++	"strconv"
++	"strings"
++
++	"github.com/gin-gonic/gin"
++)
++
++// initRelayRoutes registers the one-click relay / protocol-template helpers
++// under /panel/api/xray/relay.
++func (a *XraySettingController) initRelayRoutes(g *gin.RouterGroup) {
++	r := g.Group("/relay")
++	r.POST("/peerCert", a.relayPeerCert)
++	r.POST("/selfSignedCert", a.relaySelfSignedCert)
++	r.POST("/freePorts", a.relayFreePorts)
++}
++
++// relayPeerCert reports the remote certificate hash and trust for an SNI, used to
++// replace a link's removed allowInsecure with pinnedPeerCertSha256 when needed.
++func (a *XraySettingController) relayPeerCert(c *gin.Context) {
++	port, _ := strconv.Atoi(c.PostForm("port"))
++	var alpn []string
++	if v := c.PostForm("alpn"); v != "" {
++		alpn = strings.Split(v, ",")
++	}
++	info, err := a.RelayService.FetchPeerCert(c.PostForm("address"), port, c.PostForm("sni"), alpn)
++	if err != nil {
++		jsonMsg(c, "peer cert", err)
++		return
++	}
++	jsonObj(c, info, nil)
++}
++
++// relaySelfSignedCert creates a self-signed certificate (inline PEM plus files).
++func (a *XraySettingController) relaySelfSignedCert(c *gin.Context) {
++	cert, err := a.RelayService.GenSelfSignedCert(c.PostForm("sni"))
++	if err != nil {
++		jsonMsg(c, "self-signed cert", err)
++		return
++	}
++	jsonObj(c, cert, nil)
++}
++
++// relayFreePorts returns random ports that are free on this server; "exclude"
++// is a comma separated list of ports already taken by inbounds.
++func (a *XraySettingController) relayFreePorts(c *gin.Context) {
++	n, _ := strconv.Atoi(c.PostForm("count"))
++	exclude := map[int]bool{}
++	for _, v := range strings.Split(c.PostForm("exclude"), ",") {
++		if p, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
++			exclude[p] = true
++		}
++	}
++	jsonObj(c, a.RelayService.FreePorts(n, exclude), nil)
++}
+diff --git a/internal/web/controller/server.go b/internal/web/controller/server.go
+index a7a1384..168c767 100644
+--- a/internal/web/controller/server.go
++++ b/internal/web/controller/server.go
+@@ -78,6 +78,10 @@ func (a *ServerController) initRouter(g *gin.RouterGroup) {
+ 	g.POST("/xraylogs/:count", a.getXrayLogs)
+ 	g.POST("/amneziawglogs/:count", a.getAmneziaWGLogs)
+ 	g.POST("/importDB", a.importDB)
++	g.POST("/importLegacyDB", a.importLegacyDB)
++	g.GET("/kitDomain", a.getKitDomain)
++	g.POST("/kitDomainCheck", a.checkKitDomain)
++	g.POST("/kitDomain", a.setKitDomain)
+ 	g.POST("/getNewEchCert", a.getNewEchCert)
+ 	g.POST("/getCertHash", a.getCertHash)
+ 	g.POST("/getRemoteCertHash", a.getRemoteCertHash)
+diff --git a/internal/web/controller/xray_setting.go b/internal/web/controller/xray_setting.go
+index 16ea5fb..2db794b 100644
+--- a/internal/web/controller/xray_setting.go
++++ b/internal/web/controller/xray_setting.go
+@@ -30,6 +30,7 @@ type XraySettingController struct {
+ 	PiaService                  integration.PiaService
+ 	OutboundSubscriptionService service.OutboundSubscriptionService
+ 	GeodataService              service.GeodataService
++	RelayService                service.RelayService
+ }
+ 
+ // NewXraySettingController creates a new XraySettingController and initializes its routes.
+@@ -53,6 +54,7 @@ func (a *XraySettingController) initRouter(g *gin.RouterGroup) {
+ 	g.POST("/update", a.updateSetting)
+ 	g.POST("/resetOutboundsTraffic", a.resetOutboundsTraffic)
+ 	g.POST("/testOutbound", a.testOutbound)
++	a.initRelayRoutes(g)
+ 	g.POST("/testOutbounds", a.testOutbounds)
+ 	g.POST("/balancerStatus", a.balancerStatus)
+ 	g.POST("/balancerOverride", a.balancerOverride)
+diff --git a/internal/web/service/kit_domain.go b/internal/web/service/kit_domain.go
+new file mode 100644
+index 0000000..8e1a8e3
+--- /dev/null
++++ b/internal/web/service/kit_domain.go
+@@ -0,0 +1,152 @@
++package service
++
++import (
++	"context"
++	"crypto/x509"
++	"encoding/json"
++	"encoding/pem"
++	"errors"
++	"net"
++	"os"
++	"path/filepath"
++	"regexp"
++	"strings"
++	"time"
++
++	"github.com/mhsanaei/3x-ui/v3/internal/config"
++)
++
++// The panel runs sandboxed (read-only /root, no port 80), so it cannot issue a
++// certificate itself. It hands the domain to the x-ui-kit root helper instead:
++// it writes <db folder>/kit/request, a systemd path unit starts
++// `x-ui-kit web-domain`, and that writes <db folder>/kit/status.json.
++
++// KitCertDir is where x-ui-kit keeps the panel/domain certificate.
++const KitCertDir = "/root/ygkkkca"
++
++var domainRe = regexp.MustCompile(`^(?i)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`)
++
++// KitJob is the state of the last domain change, as written by the root helper.
++type KitJob struct {
++	State   string `json:"state"` // "", queued, running, ok, fail
++	Domain  string `json:"domain"`
++	Message string `json:"message"`
++	Log     string `json:"log"`
++	Time    int64  `json:"time"`
++}
++
++// KitDomainInfo describes the panel domain and its certificate.
++type KitDomainInfo struct {
++	Available    bool     `json:"available"`
++	Domain       string   `json:"domain"`
++	CertSubject  string   `json:"certSubject"`
++	CertIssuer   string   `json:"certIssuer"`
++	CertNames    []string `json:"certNames"`
++	CertNotAfter int64    `json:"certNotAfter"`
++	Trusted      bool     `json:"trusted"`
++	ServerIP     string   `json:"serverIp"`
++	Job          KitJob   `json:"job"`
++}
++
++// KitDomainCheck is the DNS check for a domain before it is submitted.
++type KitDomainCheck struct {
++	Domain   string   `json:"domain"`
++	Resolved []string `json:"resolved"`
++	ServerIP string   `json:"serverIp"`
++	Match    bool     `json:"match"`
++}
++
++type KitDomainService struct{}
++
++func kitDir() string { return filepath.Join(config.GetDBFolderPath(), "kit") }
++
++// NormalizeDomain lower-cases and validates a domain name.
++func NormalizeDomain(d string) (string, error) {
++	d = strings.ToLower(strings.TrimSpace(d))
++	d = strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(d, "https://"), "http://"), "/")
++	if len(d) > 253 || !domainRe.MatchString(d) {
++		return "", errors.New("域名格式不正确，例如 sz.vizar.cn")
++	}
++	return d, nil
++}
++
++func readKitJob() KitJob {
++	var job KitJob
++	if b, err := os.ReadFile(filepath.Join(kitDir(), "status.json")); err == nil {
++		_ = json.Unmarshal(b, &job)
++	}
++	// A request the helper has not picked up yet.
++	if b, err := os.ReadFile(filepath.Join(kitDir(), "request")); err == nil {
++		if d := strings.TrimSpace(string(b)); d != "" && job.State != "running" {
++			job = KitJob{State: "queued", Domain: d}
++		}
++	}
++	return job
++}
++
++// Info reports the current domain, certificate and the last job.
++func (s *KitDomainService) Info(serverIP string) *KitDomainInfo {
++	info := &KitDomainInfo{ServerIP: serverIP, Job: readKitJob()}
++	if st, err := os.Stat(filepath.Join(kitDir(), "enabled")); err == nil && !st.IsDir() {
++		info.Available = true
++	}
++	if b, err := os.ReadFile(filepath.Join(KitCertDir, "ca.log")); err == nil {
++		info.Domain = strings.TrimSpace(strings.SplitN(string(b), "\n", 2)[0])
++	}
++	if b, err := os.ReadFile(filepath.Join(KitCertDir, "cert.crt")); err == nil {
++		if blk, _ := pem.Decode(b); blk != nil {
++			if c, err := x509.ParseCertificate(blk.Bytes); err == nil {
++				info.CertSubject = c.Subject.CommonName
++				info.CertIssuer = c.Issuer.CommonName
++				if info.CertIssuer == "" && len(c.Issuer.Organization) > 0 {
++					info.CertIssuer = c.Issuer.Organization[0]
++				}
++				info.CertNames = c.DNSNames
++				info.CertNotAfter = c.NotAfter.Unix()
++				selfSigned := c.Subject.String() == c.Issuer.String()
++				info.Trusted = !selfSigned && time.Now().Before(c.NotAfter) &&
++					info.Domain != "" && c.VerifyHostname(info.Domain) == nil
++			}
++		}
++	}
++	return info
++}
++
++// Check resolves a domain and compares it with the server's public IPv4.
++func (s *KitDomainService) Check(domain, serverIP string) (*KitDomainCheck, error) {
++	d, err := NormalizeDomain(domain)
++	if err != nil {
++		return nil, err
++	}
++	out := &KitDomainCheck{Domain: d, ServerIP: serverIP, Resolved: []string{}}
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	ips, _ := net.DefaultResolver.LookupIP(ctx, "ip4", d)
++	for _, ip := range ips {
++		out.Resolved = append(out.Resolved, ip.String())
++		if serverIP != "" && ip.String() == serverIP {
++			out.Match = true
++		}
++	}
++	return out, nil
++}
++
++// Submit asks the root helper to switch the panel to a domain.
++func (s *KitDomainService) Submit(domain string) error {
++	d, err := NormalizeDomain(domain)
++	if err != nil {
++		return err
++	}
++	if _, err := os.Stat(filepath.Join(kitDir(), "enabled")); err != nil {
++		return errors.New("没有检测到 x-ui-kit 的域名服务，请先在服务器上运行一次：x-ui-kit enable-web-domain")
++	}
++	if job := readKitJob(); job.State == "running" && time.Now().Unix()-job.Time < 600 {
++		return errors.New("上一次的域名修改还在进行中，请稍等")
++	}
++	_ = os.Remove(filepath.Join(kitDir(), "status.json"))
++	tmp := filepath.Join(kitDir(), ".request.tmp")
++	if err := os.WriteFile(tmp, []byte(d+"\n"), 0o600); err != nil {
++		return err
++	}
++	return os.Rename(tmp, filepath.Join(kitDir(), "request"))
++}
+diff --git a/internal/web/service/legacy_import.go b/internal/web/service/legacy_import.go
+new file mode 100644
+index 0000000..1f6b590
+--- /dev/null
++++ b/internal/web/service/legacy_import.go
+@@ -0,0 +1,207 @@
++package service
++
++import (
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"net"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++
++	"github.com/mhsanaei/3x-ui/v3/internal/config"
++	"github.com/mhsanaei/3x-ui/v3/internal/database"
++	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
++	"github.com/mhsanaei/3x-ui/v3/internal/logger"
++)
++
++// LegacyImportReport summarizes what RepairAfterImport changed.
++type LegacyImportReport struct {
++	Inbounds     int      `json:"inbounds"`
++	CertsCreated []string `json:"certsCreated"`
++	PortsOpened  []string `json:"portsOpened"`
++	PanelPort    int      `json:"panelPort"`
++	PanelPath    string   `json:"panelPath"`
++	PanelTLS     bool     `json:"panelTls"`
++}
++
++const legacyDefaultCN = "www.bing.com"
++
++func fileExists(p string) bool {
++	st, err := os.Stat(p)
++	return err == nil && !st.IsDir()
++}
++
++// replacementPair returns a fresh certificate under <db folder>/certs/imported-*
++// for a referenced pair that is missing on disk. The panel cannot write outside
++// its own folders (systemd sandbox), so the inbound is repointed instead of the
++// old path (e.g. /root/ygkkkca) being recreated. Pairs are generated once.
++func replacementPair(cache map[string][2]string, report *LegacyImportReport, cf, kf, cn string) (string, string, bool) {
++	key := cf + "\x00" + kf
++	if got, ok := cache[key]; ok {
++		return got[0], got[1], true
++	}
++	if cn == "" {
++		cn = legacyDefaultCN
++	}
++	out, err := newSelfSigned(cn)
++	if err != nil {
++		logger.Warningf("legacy import: certificate for %s failed: %v", cf, err)
++		return "", "", false
++	}
++	sum := sha256.Sum256([]byte(key))
++	dir := filepath.Join(config.GetDBFolderPath(), "certs", "imported-"+hex.EncodeToString(sum[:])[:12])
++	out.CertFile = filepath.Join(dir, "fullchain.pem")
++	out.KeyFile = filepath.Join(dir, "privkey.pem")
++	if err := writeCertPair(out); err != nil {
++		logger.Warningf("legacy import: writing certificate for %s failed: %v", cf, err)
++		return "", "", false
++	}
++	cache[key] = [2]string{out.CertFile, out.KeyFile}
++	report.CertsCreated = append(report.CertsCreated, cf+" -> "+out.CertFile+" (CN="+cn+")")
++	return out.CertFile, out.KeyFile, true
++}
++
++func asMap(v any) map[string]any {
++	m, _ := v.(map[string]any)
++	return m
++}
++
++func settingValue(key string) string {
++	var row model.Setting
++	if err := database.GetDB().Model(&model.Setting{}).Where("key = ?", key).First(&row).Error; err != nil {
++		return ""
++	}
++	return row.Value
++}
++
++func setSettingValue(key, value string) {
++	db := database.GetDB()
++	res := db.Model(&model.Setting{}).Where("key = ?", key).Update("value", value)
++	if res.Error == nil && res.RowsAffected == 0 {
++		db.Create(&model.Setting{Key: key, Value: value})
++	}
++}
++
++// RepairAfterImport makes an imported (typically 2.x) database usable on this
++// machine: certificate files the inbounds or the panel reference but that do not
++// exist here are replaced with self-signed ones (CN = the inbound's SNI), and the
++// inbound, panel and subscription ports are allowed in the host firewall.
++func (s *RelayService) RepairAfterImport() (*LegacyImportReport, error) {
++	db := database.GetDB()
++	report := &LegacyImportReport{CertsCreated: []string{}, PortsOpened: []string{}}
++	cache := map[string][2]string{}
++
++	var inbounds []model.Inbound
++	if err := db.Model(&model.Inbound{}).Find(&inbounds).Error; err != nil {
++		return nil, err
++	}
++	report.Inbounds = len(inbounds)
++
++	for _, ib := range inbounds {
++		updates := map[string]any{}
++
++		var stream map[string]any
++		if json.Unmarshal([]byte(ib.StreamSettings), &stream) == nil && stream != nil {
++			tls := asMap(stream["tlsSettings"])
++			sni, _ := tls["serverName"].(string)
++			changed := false
++			certs, _ := tls["certificates"].([]any)
++			for _, item := range certs {
++				c := asMap(item)
++				if c == nil {
++					continue
++				}
++				cf, _ := c["certificateFile"].(string)
++				kf, _ := c["keyFile"].(string)
++				if cf == "" || kf == "" || (fileExists(cf) && fileExists(kf)) {
++					continue
++				}
++				if inline, _ := c["certificate"].([]any); len(inline) > 0 && c["useFile"] == false {
++					continue
++				}
++				if ncf, nkf, ok := replacementPair(cache, report, cf, kf, sni); ok {
++					c["certificateFile"], c["keyFile"] = ncf, nkf
++					changed = true
++				}
++			}
++			if changed {
++				if b, err := json.MarshalIndent(stream, "", "  "); err == nil {
++					updates["stream_settings"] = string(b)
++				}
++			}
++		}
++
++		if ib.Protocol == model.TUIC {
++			var settings map[string]any
++			if json.Unmarshal([]byte(ib.Settings), &settings) == nil && settings != nil {
++				srv := asMap(settings["server"])
++				if srv == nil {
++					srv = settings
++				}
++				cf, _ := srv["certificate"].(string)
++				kf, _ := srv["private_key"].(string)
++				sni, _ := srv["sni"].(string)
++				if cf != "" && kf != "" && !(fileExists(cf) && fileExists(kf)) {
++					if ncf, nkf, ok := replacementPair(cache, report, cf, kf, sni); ok {
++						srv["certificate"], srv["private_key"] = ncf, nkf
++						if b, err := json.MarshalIndent(settings, "", "  "); err == nil {
++							updates["settings"] = string(b)
++						}
++					}
++				}
++			}
++		}
++
++		if len(updates) > 0 {
++			if err := db.Model(&model.Inbound{}).Where("id = ?", ib.Id).Updates(updates).Error; err != nil {
++				logger.Warningf("legacy import: updating inbound %d failed: %v", ib.Id, err)
++			}
++		}
++		if ib.Enable && ib.NodeID == nil {
++			report.PortsOpened = append(report.PortsOpened, OpenFirewallPort(ib.Listen, ib.Port, string(ib.Protocol))...)
++		}
++	}
++
++	// Panel and subscription certificates that point at files this machine lacks.
++	for _, pair := range [][2]string{{"webCertFile", "webKeyFile"}, {"subCertFile", "subKeyFile"}} {
++		cf, kf := settingValue(pair[0]), settingValue(pair[1])
++		if cf == "" || kf == "" || (fileExists(cf) && fileExists(kf)) {
++			continue
++		}
++		cn := settingValue("webDomain")
++		if net.ParseIP(cn) != nil {
++			cn = ""
++		}
++		if ncf, nkf, ok := replacementPair(cache, report, cf, kf, cn); ok {
++			setSettingValue(pair[0], ncf)
++			setSettingValue(pair[1], nkf)
++		}
++	}
++
++	report.PanelPort, _ = strconv.Atoi(settingValue("webPort"))
++	if report.PanelPort == 0 {
++		report.PanelPort = 2053
++	}
++	report.PanelPath = settingValue("webBasePath")
++	if report.PanelPath == "" {
++		report.PanelPath = "/"
++	}
++	if !strings.HasPrefix(report.PanelPath, "/") {
++		report.PanelPath = "/" + report.PanelPath
++	}
++	if !strings.HasSuffix(report.PanelPath, "/") {
++		report.PanelPath += "/"
++	}
++	report.PanelTLS = settingValue("webCertFile") != "" && fileExists(settingValue("webCertFile"))
++	report.PortsOpened = append(report.PortsOpened, OpenFirewallPort("", report.PanelPort, "tcp")...)
++	if settingValue("subEnable") != "false" {
++		if p, err := strconv.Atoi(settingValue("subPort")); err == nil {
++			report.PortsOpened = append(report.PortsOpened, OpenFirewallPort("", p, "tcp")...)
++		}
++	}
++	logger.Infof("legacy import: %d inbounds, %d certificates created, %d firewall rules",
++		report.Inbounds, len(report.CertsCreated), len(report.PortsOpened))
++	return report, nil
++}
+diff --git a/internal/web/service/relay.go b/internal/web/service/relay.go
+new file mode 100644
+index 0000000..901066b
+--- /dev/null
++++ b/internal/web/service/relay.go
+@@ -0,0 +1,266 @@
++package service
++
++import (
++	"context"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/sha256"
++	"crypto/tls"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/hex"
++	"encoding/pem"
++	"errors"
++	"fmt"
++	"math/big"
++	mrand "math/rand/v2"
++	"net"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/mhsanaei/3x-ui/v3/internal/config"
++	"github.com/mhsanaei/3x-ui/v3/internal/logger"
++	"github.com/mhsanaei/3x-ui/v3/internal/util/netsafe"
++)
++
++// RelayService backs the one-click relay and protocol-template tools: remote
++// certificate checks, self-signed certificates, free ports and firewall rules.
++type RelayService struct{}
++
++// PeerCertInfo describes the TLS certificate a remote server presents for an SNI.
++type PeerCertInfo struct {
++	Sha256    string `json:"sha256"`
++	Subject   string `json:"subject"`
++	Issuer    string `json:"issuer"`
++	DNSNames  string `json:"dnsNames"`
++	NotAfter  int64  `json:"notAfter"`
++	Valid     bool   `json:"valid"`
++	VerifyErr string `json:"verifyErr"`
++}
++
++// FetchPeerCert handshakes (without verification) with address:port using
++// serverName as SNI, and reports the leaf hash plus whether the chain is trusted
++// for that name. A trusted certificate needs no pin, so it survives renewals.
++func (s *RelayService) FetchPeerCert(address string, port int, serverName string, alpn []string) (*PeerCertInfo, error) {
++	address = strings.TrimSpace(address)
++	if address == "" || port <= 0 || port > 65535 {
++		return nil, errors.New("invalid address or port")
++	}
++	sni := strings.TrimSpace(serverName)
++	if sni == "" && net.ParseIP(address) == nil {
++		sni = address
++	}
++	var protos []string
++	for _, p := range alpn {
++		p = strings.TrimSpace(p)
++		if p != "" && p != "h3" {
++			protos = append(protos, p)
++		}
++	}
++	ctx, cancel := context.WithTimeout(netsafe.ContextWithAllowPrivate(context.Background(), false), 10*time.Second)
++	defer cancel()
++	raw, err := netsafe.SSRFGuardedDialContext(ctx, "tcp", net.JoinHostPort(address, strconv.Itoa(port)))
++	if err != nil {
++		return nil, fmt.Errorf("dial %s:%d failed: %w", address, port, err)
++	}
++	defer raw.Close()
++	_ = raw.SetDeadline(time.Now().Add(10 * time.Second))
++	conn := tls.Client(raw, &tls.Config{ServerName: sni, InsecureSkipVerify: true, NextProtos: protos})
++	if err := conn.HandshakeContext(ctx); err != nil {
++		return nil, fmt.Errorf("tls handshake with %s:%d failed: %w", address, port, err)
++	}
++	certs := conn.ConnectionState().PeerCertificates
++	if len(certs) == 0 {
++		return nil, errors.New("server sent no certificate")
++	}
++	leaf := certs[0]
++	sum := sha256.Sum256(leaf.Raw)
++	info := &PeerCertInfo{
++		Sha256:   hex.EncodeToString(sum[:]),
++		Subject:  leaf.Subject.CommonName,
++		Issuer:   leaf.Issuer.CommonName,
++		DNSNames: strings.Join(leaf.DNSNames, ","),
++		NotAfter: leaf.NotAfter.UnixMilli(),
++	}
++	opts := x509.VerifyOptions{DNSName: sni, Intermediates: x509.NewCertPool()}
++	for _, c := range certs[1:] {
++		opts.Intermediates.AddCert(c)
++	}
++	if _, err := leaf.Verify(opts); err == nil {
++		info.Valid = true
++	} else {
++		info.VerifyErr = err.Error()
++	}
++	return info, nil
++}
++
++// SelfSignedCert is a generated certificate for TLS inbounds without a real domain.
++// CertFile/KeyFile hold the same material on disk for file-only consumers (TUIC).
++type SelfSignedCert struct {
++	Cert     string `json:"cert"`
++	Key      string `json:"key"`
++	Sha256   string `json:"sha256"`
++	CertFile string `json:"certFile"`
++	KeyFile  string `json:"keyFile"`
++}
++
++// GenSelfSignedCert creates a 10-year ECDSA P-256 certificate for serverName
++// and also writes it under <db folder>/certs/selfsigned-<id>/.
++func (s *RelayService) GenSelfSignedCert(serverName string) (*SelfSignedCert, error) {
++	serverName = strings.TrimSpace(serverName)
++	if serverName == "" || strings.ContainsAny(serverName, "/\\ \t") {
++		return nil, errors.New("invalid server name")
++	}
++	out, err := newSelfSigned(serverName)
++	if err != nil {
++		return nil, err
++	}
++	dir := filepath.Join(config.GetDBFolderPath(), "certs", "selfsigned-"+out.Sha256[:12])
++	out.CertFile = filepath.Join(dir, "fullchain.pem")
++	out.KeyFile = filepath.Join(dir, "privkey.pem")
++	if err := writeCertPair(out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++// writeCertPair stores the PEMs at out.CertFile / out.KeyFile (key 0600).
++func writeCertPair(out *SelfSignedCert) error {
++	for _, dir := range []string{filepath.Dir(out.CertFile), filepath.Dir(out.KeyFile)} {
++		if err := os.MkdirAll(dir, 0o700); err != nil {
++			return fmt.Errorf("create cert dir: %w", err)
++		}
++	}
++	if err := os.WriteFile(out.CertFile, []byte(out.Cert+"\n"), 0o644); err != nil {
++		return err
++	}
++	return os.WriteFile(out.KeyFile, []byte(out.Key+"\n"), 0o600)
++}
++
++// newSelfSigned builds the certificate in memory; file paths are left empty.
++func newSelfSigned(serverName string) (*SelfSignedCert, error) {
++	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		return nil, err
++	}
++	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 120))
++	if err != nil {
++		return nil, err
++	}
++	now := time.Now()
++	tmpl := &x509.Certificate{
++		SerialNumber:          serial,
++		Subject:               pkix.Name{CommonName: serverName},
++		NotBefore:             now.Add(-24 * time.Hour),
++		NotAfter:              now.AddDate(10, 0, 0),
++		KeyUsage:              x509.KeyUsageDigitalSignature,
++		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
++		BasicConstraintsValid: true,
++	}
++	if ip := net.ParseIP(serverName); ip != nil {
++		tmpl.IPAddresses = []net.IP{ip}
++	} else {
++		tmpl.DNSNames = []string{serverName}
++	}
++	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
++	if err != nil {
++		return nil, err
++	}
++	keyDer, err := x509.MarshalECPrivateKey(priv)
++	if err != nil {
++		return nil, err
++	}
++	sum := sha256.Sum256(der)
++	return &SelfSignedCert{
++		Cert:   strings.TrimSpace(string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))),
++		Key:    strings.TrimSpace(string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDer}))),
++		Sha256: hex.EncodeToString(sum[:]),
++	}, nil
++}
++
++// FreePorts returns up to n random ports in [20000, 60000] that are free for
++// both TCP and UDP right now and not listed in exclude.
++func (s *RelayService) FreePorts(n int, exclude map[int]bool) []int {
++	if n < 1 {
++		n = 1
++	}
++	if n > 10 {
++		n = 10
++	}
++	ports := make([]int, 0, n)
++	tried := map[int]bool{}
++	for attempts := 0; len(ports) < n && attempts < 500; attempts++ {
++		p := 20000 + mrand.IntN(40001)
++		if tried[p] || exclude[p] {
++			continue
++		}
++		tried[p] = true
++		l, err := net.Listen("tcp", ":"+strconv.Itoa(p))
++		if err != nil {
++			continue
++		}
++		l.Close()
++		u, err := net.ListenPacket("udp", ":"+strconv.Itoa(p))
++		if err != nil {
++			continue
++		}
++		u.Close()
++		ports = append(ports, p)
++	}
++	return ports
++}
++
++// OpenFirewallPort allows an inbound port in the host firewall (ufw, which the
++// BT/aaPanel firewall drives on Debian/Ubuntu, or firewalld). Best effort: it
++// does nothing without an active firewall or for loopback-only inbounds.
++// UDP-based protocols (Hysteria2, TUIC, WireGuard...) also get the UDP rule.
++func OpenFirewallPort(listen string, port int, protocol string) []string {
++	var opened []string
++	if port <= 0 || port > 65535 {
++		return nil
++	}
++	if ip := net.ParseIP(strings.TrimSpace(listen)); ip != nil && ip.IsLoopback() {
++		return nil
++	}
++	protos := []string{"tcp"}
++	switch strings.ToLower(protocol) {
++	case "hysteria", "tuic", "wireguard", "amneziawg", "masque":
++		protos = []string{"udp"}
++	case "shadowsocks", "mixed", "tunnel":
++		protos = []string{"tcp", "udp"}
++	}
++	p := strconv.Itoa(port)
++	if ufw, err := exec.LookPath("ufw"); err == nil {
++		if out, err := exec.Command(ufw, "status").Output(); err == nil && strings.Contains(string(out), "Status: active") {
++			for _, proto := range protos {
++				if out, err := exec.Command(ufw, "allow", p+"/"+proto).CombinedOutput(); err != nil {
++					logger.Warningf("firewall: ufw allow %s/%s failed: %v %s", p, proto, err, strings.TrimSpace(string(out)))
++				} else {
++					opened = append(opened, p+"/"+proto)
++					logger.Infof("firewall: ufw allowed %s/%s", p, proto)
++				}
++			}
++		}
++	}
++	if fw, err := exec.LookPath("firewall-cmd"); err == nil && exec.Command(fw, "--state").Run() == nil {
++		changed := false
++		for _, proto := range protos {
++			if out, err := exec.Command(fw, "--permanent", "--add-port="+p+"/"+proto).CombinedOutput(); err != nil {
++				logger.Warningf("firewall: firewalld add-port %s/%s failed: %v %s", p, proto, err, strings.TrimSpace(string(out)))
++			} else {
++				changed = true
++				opened = append(opened, p+"/"+proto)
++				logger.Infof("firewall: firewalld allowed %s/%s", p, proto)
++			}
++		}
++		if changed {
++			_ = exec.Command(fw, "--reload").Run()
++		}
++	}
++	return opened
++}
+diff --git a/internal/web/translation/en-US.json b/internal/web/translation/en-US.json
+index 38a3c67..89f1b47 100644
+--- a/internal/web/translation/en-US.json
++++ b/internal/web/translation/en-US.json
+@@ -292,7 +292,38 @@
+       "importKeepHostSettings": "Keep this machine's settings",
+       "importKeepHostSettingsDesc": "Keeps this panel's listen addresses, ports, base path, certificates and node identity instead of taking them from the uploaded file.",
+       "logLines": "Number of lines",
+-      "timeRange": "Time range"
++      "timeRange": "Time range",
++      "legacyImport": "Import from older panel (2.x)",
++      "legacyImportDesc": "Upload x-ui.db from an older 3x-ui/x-ui panel. Data is migrated, the old panel port, path and logins are used, missing certificate files are recreated (named after each node's SNI) and all node ports are opened. Afterwards you are taken to the old panel address.",
++      "legacyImportDone": "Imported {inbounds} inbounds, recreated {certs} certificates, opened {ports} ports. Restarting, then opening {url} …",
++      "kitDomain": {
++        "title": "Panel domain / certificate",
++        "current": "Current domain",
++        "none": "Not set",
++        "cert": "Certificate",
++        "certTrusted": "Trusted ({issuer})",
++        "certSelf": "Self-signed",
++        "certMissing": "None",
++        "expires": "expires {date}",
++        "serverIp": "Server IP",
++        "unavailable": "The x-ui-kit domain service is not installed. Run once on the server: x-ui-kit enable-web-domain",
++        "newDomain": "New domain",
++        "placeholder": "e.g. panel.example.com",
++        "check": "Check DNS",
++        "match": "{domain} points to this server ({ip}). Ready to issue a certificate.",
++        "mismatch": "{domain} points to {resolved}, not this server ({ip}). Add an A record with value {ip} and check again in a few minutes.",
++        "unresolved": "{domain} does not resolve yet. Add an A record with value {ip} and check again in a few minutes.",
++        "apply": "Issue certificate and switch",
++        "applyHint": "Issues a Let's Encrypt certificate (auto-renewed) for the new domain, then restarts the panel (~10 s). Port 80 must be open in the provider firewall.",
++        "queued": "Submitted, waiting for the server…",
++        "running": "Issuing a certificate for {domain} (30 s – 2 min)…",
++        "ok": "Switched to {domain}. New panel address:",
++        "fail": "Failed: {msg}",
++        "log": "Log",
++        "open": "Open new address",
++        "note": "Nodes that use this certificate switch to the new one too; clients that skip certificate verification keep working. Update the server address in clients to the new domain yourself."
++      },
++      "kitDomainBtn": "Domain"
+     },
+     "inbounds": {
+       "totalDownUp": "Total Sent/Received",
+@@ -785,7 +816,27 @@
+         "peerNumber": "Peer {n}",
+         "peerNumberConfig": "Peer {n} config"
+       },
+-      "sniffingDestOverride": "Destination override"
++      "sniffingDestOverride": "Destination override",
++      "tpl": {
++        "title": "Protocol Templates",
++        "template": "Template",
++        "all": "All protocols",
++        "selfSigned": "self-signed",
++        "unsupported": "not supported by this panel",
++        "remark": "Remark prefix",
++        "randomPort": "Pick new free ports",
++        "portUsed": "Port already in use",
++        "realityTarget": "Reality target",
++        "scan": "Scan",
++        "scanBest": "Best reachable target",
++        "scanFailed": "No reachable Reality target found automatically; enter one as host:443.",
++        "certSni": "Certificate domain (SNI)",
++        "anytlsHint": "AnyTLS is a sing-box protocol; this panel's cores cannot serve it as an inbound.",
++        "firewall": "Ports are opened in ufw/firewalld automatically. Also allow them in the cloud security group:",
++        "selfSignedHint": "Self-signed certificates: Trojan/Hysteria2 links carry the certificate fingerprint (pcs/pinSHA256) for current clients; TUIC links skip verification. Older clients may need certificate verification turned off manually.",
++        "create": "Create",
++        "done": "Inbounds created: {count}"
++      }
+     },
+     "clients": {
+       "tabBasics": "Basics",
+@@ -2492,7 +2543,32 @@
+       "defaultOutboundDesc": "Traffic that does not match any routing rule uses this outbound (Xray uses the first outbound in the list).",
+       "routingScript": "Routing Script",
+       "routingScriptDesc": "Path to a .lua file defining HandleRoute, absolute or relative to the Xray bin folder. The script then picks every route and Xray ignores all routing rules, the panel's api rule included: send the api inbound to the api outbound or traffic stats and live client changes stop. Xray will not start if the file is missing or invalid.",
+-      "routingScriptActive": "A routing script is set under {section}, so Xray ignores these rules."
++      "routingScriptActive": "A routing script is set under {section}, so Xray ignores these rules.",
++      "relay": {
++        "title": "One-click Relay",
++        "add": "Add Relay",
++        "desc": "Paste the landing node's share link and choose which inbounds on this server forward to it. An outbound and a routing rule are created, saved, and Xray restarts.",
++        "link": "Landing link",
++        "badLink": "Unrecognized link",
++        "cert": "Certificate",
++        "insecureHint": "This link skips certificate verification (allowInsecure), which Xray no longer supports. The certificate was checked: a trusted one is verified normally, otherwise its SHA256 fingerprint is pinned.",
++        "insecureUdpHint": "This UDP link skips certificate verification, which Xray no longer supports, and its certificate cannot be fetched over TCP. Paste the server certificate's SHA256 fingerprint below.",
++        "fetchCert": "Check certificate",
++        "certValid": "Trusted certificate",
++        "certPinned": "Fingerprint pinned",
++        "certExpire": "expires",
++        "pinPlaceholder": "Certificate SHA256 fingerprint (empty = normal verification)",
++        "dupTag": "This tag already exists",
++        "inbounds": "Relay inbounds",
++        "inboundsHint": "Inbounds that forward to the landing node",
++        "replaceHint": "Moved from:",
++        "test": "Test",
++        "testNow": "Test now",
++        "fail": "Failed",
++        "configRejected": "Xray rejects this outbound, so nothing was saved (saving it would stop Xray). See the error below.",
++        "addedButFailed": "Relay added, but the landing node is not reachable yet. Check the test result.",
++        "added": "Relay added"
++      }
+     },
+     "sponsors": {
+       "title": "Sponsors",
+diff --git a/internal/web/translation/zh-CN.json b/internal/web/translation/zh-CN.json
+index 0ef6028..c5de9f9 100644
+--- a/internal/web/translation/zh-CN.json
++++ b/internal/web/translation/zh-CN.json
+@@ -292,7 +292,38 @@
+       "importKeepHostSettings": "保留本机设置",
+       "importKeepHostSettingsDesc": "保留本面板的监听地址、端口、基础路径、证书和节点身份，而不是使用上传文件中的值。",
+       "logLines": "行数",
+-      "timeRange": "时间范围"
++      "timeRange": "时间范围",
++      "legacyImport": "老版本导入（2.x 面板的 x-ui.db）",
++      "legacyImportDesc": "上传老版 3x-ui / x-ui 面板的 x-ui.db：自动迁移数据，使用老面板的端口、路径和账号密码，补齐缺失的证书（名称用节点的 SNI），并放行所有节点端口。完成后自动跳转到老面板地址。",
++      "legacyImportDone": "已导入 {inbounds} 个入站，补齐 {certs} 张证书，放行 {ports} 个端口。面板重启中，稍后跳转到 {url} …",
++      "kitDomain": {
++        "title": "面板域名 / 证书",
++        "current": "当前域名",
++        "none": "未设置",
++        "cert": "证书",
++        "certTrusted": "正式证书（{issuer}）",
++        "certSelf": "自签证书",
++        "certMissing": "没有证书",
++        "expires": "到期 {date}",
++        "serverIp": "本机 IP",
++        "unavailable": "没有检测到 x-ui-kit 的域名服务。请在服务器上运行一次：x-ui-kit enable-web-domain",
++        "newDomain": "新域名",
++        "placeholder": "例如 sz.vizar.cn",
++        "check": "检查解析",
++        "match": "{domain} 已解析到本机 {ip}，可以申请证书。",
++        "mismatch": "{domain} 解析到 {resolved}，不是本机 {ip}。请先到域名后台添加 A 记录：主机记录填域名前缀，记录值填 {ip}，等几分钟再检查。",
++        "unresolved": "{domain} 还没有解析。请先到域名后台添加 A 记录，记录值填本机 IP {ip}，等几分钟再检查。",
++        "apply": "申请证书并切换",
++        "applyHint": "会用 Let's Encrypt 为新域名申请正式证书（自动续期），面板随后重启约 10 秒。需要云服务商安全组放行 80 端口。",
++        "queued": "已提交，等待服务器处理…",
++        "running": "正在为 {domain} 申请证书（约 30 秒~2 分钟）…",
++        "ok": "已切换到 {domain}。新的管理地址：",
++        "fail": "没有成功：{msg}",
++        "log": "详细日志",
++        "open": "打开新地址",
++        "note": "使用这张证书的节点也会一起换成新证书，客户端开了「允许不安全」的不受影响；客户端里填的服务器地址需要你自己改成新域名。"
++      },
++      "kitDomainBtn": "域名证书"
+     },
+     "inbounds": {
+       "totalDownUp": "总上传 / 下载",
+@@ -785,7 +816,27 @@
+         "peerNumberConfig": "Peer {n} 配置"
+       },
+       "sniffingDestOverride": "目标覆盖",
+-      "advancedTitle": "高级设置"
++      "advancedTitle": "高级设置",
++      "tpl": {
++        "title": "一键协议模板",
++        "template": "模板",
++        "all": "全部协议",
++        "selfSigned": "自签证书",
++        "unsupported": "本面板不支持",
++        "remark": "备注前缀",
++        "randomPort": "重新随机空闲端口",
++        "portUsed": "端口已被占用",
++        "realityTarget": "Reality 目标网站",
++        "scan": "扫描",
++        "scanBest": "最佳可用目标",
++        "scanFailed": "没有自动找到可用的 Reality 目标，请手动填写，格式 域名:443。",
++        "certSni": "证书域名（SNI）",
++        "anytlsHint": "AnyTLS 是 sing-box 的协议，本面板的内核不能把它当入站使用。",
++        "firewall": "会自动在 ufw/firewalld 放行端口。云服务商安全组还需手动放行：",
++        "selfSignedHint": "自签证书：Trojan / Hysteria2 的分享链接带有证书指纹（pcs / pinSHA256），新版客户端可直接使用；TUIC 链接会跳过证书验证。旧客户端可能需要手动开启「跳过证书验证」。",
++        "create": "一键创建",
++        "done": "已创建 {count} 个入站"
++      }
+     },
+     "clients": {
+       "tabBasics": "基本",
+@@ -2371,7 +2422,32 @@
+       "defaultOutboundDesc": "未匹配任何路由规则的流量走此出站（列表中的第一个出站）。",
+       "routingScript": "路由脚本",
+       "routingScriptDesc": "定义了 HandleRoute 的 .lua 文件路径，可为绝对路径或相对于 Xray bin 目录的路径。设置后由脚本选择所有路由，Xray 会忽略全部路由规则，包括面板的 api 规则：请把 api 入站路由到 api 出站，否则流量统计和客户端变更的实时生效都会停止。文件不存在或无效时 Xray 无法启动。",
+-      "routingScriptActive": "已在“{section}”中设置路由脚本，因此 Xray 会忽略这些规则。"
++      "routingScriptActive": "已在“{section}”中设置路由脚本，因此 Xray 会忽略这些规则。",
++      "relay": {
++        "title": "一键中转",
++        "add": "添加中转",
++        "desc": "粘贴落地机的分享链接，选择本机哪些入站转发过去。会自动创建出站和路由规则，保存并重启 Xray。",
++        "link": "落地机链接",
++        "badLink": "无法识别的链接",
++        "cert": "证书",
++        "insecureHint": "这个链接要求跳过证书验证（allowInsecure），新版 Xray 已不支持。已自动检查证书：证书有效就正常验证，无效则改用证书指纹固定。",
++        "insecureUdpHint": "这个 UDP 链接要求跳过证书验证，新版 Xray 已不支持，而且 UDP 协议无法自动读取证书。请在下方粘贴落地机证书的 SHA256 指纹。",
++        "fetchCert": "检查证书",
++        "certValid": "证书有效",
++        "certPinned": "已固定指纹",
++        "certExpire": "到期",
++        "pinPlaceholder": "证书 SHA256 指纹（留空 = 正常验证证书）",
++        "dupTag": "该标签已存在",
++        "inbounds": "中转入站",
++        "inboundsHint": "选择要转发到落地机的入站",
++        "replaceHint": "将从原中转改走新落地：",
++        "test": "测试",
++        "testNow": "立即测试",
++        "fail": "失败",
++        "configRejected": "Xray 不接受这个出站配置，已阻止保存（否则会导致 Xray 无法启动）。错误见下方。",
++        "addedButFailed": "中转已添加，但暂时连不通落地机，请查看测试结果。",
++        "added": "中转已添加"
++      }
+     },
+     "hosts": {
+       "addHost": "添加主机",
+diff --git a/internal/web/translation/zh-TW.json b/internal/web/translation/zh-TW.json
+index e77b37a..8eb0625 100644
+--- a/internal/web/translation/zh-TW.json
++++ b/internal/web/translation/zh-TW.json
+@@ -292,7 +292,38 @@
+       "importKeepHostSettings": "保留本機設定",
+       "importKeepHostSettingsDesc": "保留本面板的監聽位址、連接埠、基礎路徑、憑證與節點身分，而不是使用上傳檔案中的值。",
+       "logLines": "行數",
+-      "timeRange": "時間範圍"
++      "timeRange": "時間範圍",
++      "legacyImport": "舊版本匯入（2.x 面板的 x-ui.db）",
++      "legacyImportDesc": "上傳舊版 3x-ui / x-ui 面板的 x-ui.db：自動遷移資料，使用舊面板的埠、路徑和帳號密碼，補齊缺失的憑證（名稱用節點的 SNI），並放行所有節點埠。完成後自動跳轉到舊面板位址。",
++      "legacyImportDone": "已匯入 {inbounds} 個入站，補齊 {certs} 張憑證，放行 {ports} 個埠。面板重啟中，稍後跳轉到 {url} …",
++      "kitDomain": {
++        "title": "面板域名 / 證書",
++        "current": "当前域名",
++        "none": "未設置",
++        "cert": "證書",
++        "certTrusted": "正式證書（{issuer}）",
++        "certSelf": "自簽證書",
++        "certMissing": "沒有證書",
++        "expires": "到期 {date}",
++        "serverIp": "本機 IP",
++        "unavailable": "沒有檢測到 x-ui-kit 的域名服務。請在服務器上運行一次：x-ui-kit enable-web-domain",
++        "newDomain": "新域名",
++        "placeholder": "例如 sz.vizar.cn",
++        "check": "檢查解析",
++        "match": "{domain} 已解析到本機 {ip}，可以申請證書。",
++        "mismatch": "{domain} 解析到 {resolved}，不是本機 {ip}。請先到域名後台添加 A 記錄：主機記錄填域名前綴，記錄值填 {ip}，等幾分鐘再檢查。",
++        "unresolved": "{domain} 還沒有解析。請先到域名後台添加 A 記錄，記錄值填本機 IP {ip}，等幾分鐘再檢查。",
++        "apply": "申請證書并切換",
++        "applyHint": "会用 Let's Encrypt 為新域名申請正式證書（自動續期），面板随後重啟約 10 秒。需要雲服務商安全組放行 80 端口。",
++        "queued": "已提交，等待服務器處理…",
++        "running": "正在為 {domain} 申請證書（約 30 秒~2 分鐘）…",
++        "ok": "已切換到 {domain}。新的管理地址：",
++        "fail": "沒有成功：{msg}",
++        "log": "詳細日誌",
++        "open": "打開新地址",
++        "note": "使用這張證書的節點也會一起換成新證書，客戶端開了「允許不安全」的不受影響；客戶端裡填的伺服器地址需要你自己改成新域名。"
++      },
++      "kitDomainBtn": "域名證書"
+     },
+     "inbounds": {
+       "totalDownUp": "總上傳 / 下載",
+@@ -785,7 +816,27 @@
+         "peerNumberConfig": "Peer {n} 設定"
+       },
+       "sniffingDestOverride": "目標覆寫",
+-      "advancedTitle": "進階設定"
++      "advancedTitle": "進階設定",
++      "tpl": {
++        "title": "一鍵協議模板",
++        "template": "模板",
++        "all": "全部協議",
++        "selfSigned": "自簽憑證",
++        "unsupported": "本面板不支援",
++        "remark": "備註前綴",
++        "randomPort": "重新隨機空閒埠",
++        "portUsed": "埠已被佔用",
++        "realityTarget": "Reality 目標網站",
++        "scan": "掃描",
++        "scanBest": "最佳可用目標",
++        "scanFailed": "沒有自動找到可用的 Reality 目標，請手動填寫，格式 網域:443。",
++        "certSni": "憑證網域（SNI）",
++        "anytlsHint": "AnyTLS 是 sing-box 的協議，本面板的核心不能把它當入站使用。",
++        "firewall": "會自動在 ufw/firewalld 放行埠。雲端服務商安全組還需手動放行：",
++        "selfSignedHint": "自簽憑證：Trojan / Hysteria2 的分享連結帶有憑證指紋（pcs / pinSHA256），新版客戶端可直接使用；TUIC 連結會跳過憑證驗證。舊客戶端可能需要手動開啟「跳過憑證驗證」。",
++        "create": "一鍵建立",
++        "done": "已建立 {count} 個入站"
++      }
+     },
+     "clients": {
+       "tabBasics": "基本",
+@@ -2371,7 +2422,32 @@
+       "defaultOutboundDesc": "未符合任何路由規則的流量走此出站（清單中的第一個出站）。",
+       "routingScript": "路由腳本",
+       "routingScriptDesc": "定義了 HandleRoute 的 .lua 檔案路徑，可為絕對路徑或相對於 Xray bin 資料夾的路徑。設定後由腳本選擇所有路由，Xray 會忽略全部路由規則，包括面板的 api 規則：請將 api 入站路由到 api 出站，否則流量統計與用戶端變更的即時套用都會停止。檔案不存在或無效時 Xray 無法啟動。",
+-      "routingScriptActive": "已在「{section}」中設定路由腳本，因此 Xray 會忽略這些規則。"
++      "routingScriptActive": "已在「{section}」中設定路由腳本，因此 Xray 會忽略這些規則。",
++      "relay": {
++        "title": "一鍵中轉",
++        "add": "新增中轉",
++        "desc": "貼上落地機的分享連結，選擇本機哪些入站轉發過去。會自動建立出站和路由規則，儲存並重啟 Xray。",
++        "link": "落地機連結",
++        "badLink": "無法識別的連結",
++        "cert": "憑證",
++        "insecureHint": "這個連結要求跳過憑證驗證（allowInsecure），新版 Xray 已不支援。已自動檢查憑證：憑證有效就正常驗證，無效則改用憑證指紋固定。",
++        "insecureUdpHint": "這個 UDP 連結要求跳過憑證驗證，新版 Xray 已不支援，而且 UDP 協議無法自動讀取憑證。請在下方貼上落地機憑證的 SHA256 指紋。",
++        "fetchCert": "檢查憑證",
++        "certValid": "憑證有效",
++        "certPinned": "已固定指紋",
++        "certExpire": "到期",
++        "pinPlaceholder": "憑證 SHA256 指紋（留空 = 正常驗證憑證）",
++        "dupTag": "該標籤已存在",
++        "inbounds": "中轉入站",
++        "inboundsHint": "選擇要轉發到落地機的入站",
++        "replaceHint": "將從原中轉改走新落地：",
++        "test": "測試",
++        "testNow": "立即測試",
++        "fail": "失敗",
++        "configRejected": "Xray 不接受這個出站設定，已阻止儲存（否則會導致 Xray 無法啟動）。錯誤見下方。",
++        "addedButFailed": "中轉已新增，但暫時連不通落地機，請查看測試結果。",
++        "added": "中轉已新增"
++      }
+     },
+     "hosts": {
+       "addHost": "新增 Host",
+diff --git a/main.go b/main.go
+index a2fbdce..c718511 100644
+--- a/main.go
++++ b/main.go
+@@ -136,7 +136,9 @@ func runWebServer() {
+ 	global.SetSubServer(subServer)
+ 	err = subServer.Start()
+ 	if err != nil {
+-		log.Fatalf("Error starting sub server: %v", err)
++		// A busy subscription port (e.g. taken by another panel) must not take the
++		// whole panel down; subscriptions stay off until the port is changed.
++		log.Printf("Error starting sub server (panel keeps running): %v", err)
+ 	}
+ 
+ 	sigCh := make(chan os.Signal, 8)
+@@ -198,9 +200,10 @@ func runWebServer() {
+ 			global.SetSubServer(subServer)
+ 			err = subServer.Start()
+ 			if err != nil {
+-				log.Fatalf("Error restarting sub server: %v", err)
++				log.Printf("Error restarting sub server (panel keeps running): %v", err)
++			} else {
++				log.Println("Sub server restarted successfully.")
+ 			}
+-			log.Println("Sub server restarted successfully.")
+ 		case sys.SIGUSR1:
+ 			logger.Info("Received USR1 signal, restarting xray-core...")
+ 			err := server.RestartXray()
