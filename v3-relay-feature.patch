@@ -10,8 +10,243 @@ index ca85055..b7832c1 100644
  };
  
  export default function CommandPalette() {
+diff --git a/frontend/src/components/goduck/GoduckHero.tsx b/frontend/src/components/goduck/GoduckHero.tsx
+new file mode 100644
+index 0000000..6d65645
+--- /dev/null
++++ b/frontend/src/components/goduck/GoduckHero.tsx
+@@ -0,0 +1,44 @@
++import './goduck.css';
++
++// Block-letter "GODUCK" (ANSI Shadow style), shared with the x-ui-kit installer banner.
++export const GODUCK_ART = [
++  ' ██████╗  ██████╗ ██████╗ ██╗   ██╗ ██████╗██╗  ██╗',
++  '██╔════╝ ██╔═══██╗██╔══██╗██║   ██║██╔════╝██║ ██╔╝',
++  '██║  ███╗██║   ██║██║  ██║██║   ██║██║     █████╔╝ ',
++  '██║   ██║██║   ██║██║  ██║██║   ██║██║     ██╔═██╗ ',
++  '╚██████╔╝╚██████╔╝██████╔╝╚██████╔╝╚██████╗██║  ██╗',
++  ' ╚═════╝  ╚═════╝ ╚═════╝  ╚═════╝  ╚═════╝╚═╝  ╚═╝',
++].join('\n');
++
++interface GoduckHeroProps {
++  version?: string;
++}
++
++export default function GoduckHero({ version }: GoduckHeroProps) {
++  return (
++    <section className="goduck-hero" aria-label="GODUCK">
++      <div className="goduck-hero-grid" aria-hidden="true" />
++      <div className="goduck-hero-scan" aria-hidden="true" />
++      <pre className="goduck-art" aria-hidden="true">
++        {GODUCK_ART}
++      </pre>
++      <div className="goduck-hero-meta">
++        <span className="goduck-hero-tag">
++          <span className="goduck-dot" aria-hidden="true" />
++          SECURE · FAST · STABLE
++        </span>
++        <span className="goduck-hero-sub">
++          {version ? `3X-UI ${version}` : '3X-UI'} · x-ui-kit
++          <span className="goduck-cursor" aria-hidden="true">
++            _
++          </span>
++        </span>
++      </div>
++    </section>
++  );
++}
++
++// Gradient wordmark for the sidebar, drawer and login card.
++export function GoduckWordmark({ short = false, className = '' }: { short?: boolean; className?: string }) {
++  return <span className={`goduck-text ${className}`.trim()}>{short ? 'GD' : 'GODUCK'}</span>;
++}
+diff --git a/frontend/src/components/goduck/goduck.css b/frontend/src/components/goduck/goduck.css
+new file mode 100644
+index 0000000..c529081
+--- /dev/null
++++ b/frontend/src/components/goduck/goduck.css
+@@ -0,0 +1,179 @@
++/* GODUCK branding: animated gradient wordmark and dashboard hero. */
++
++.goduck-text {
++  background: linear-gradient(90deg, #22d3ee, #818cf8, #f472b6, #22d3ee);
++  background-size: 300% 100%;
++  -webkit-background-clip: text;
++  background-clip: text;
++  color: transparent;
++  -webkit-text-fill-color: transparent;
++  font-weight: 800;
++  letter-spacing: 1.5px;
++  animation: goduck-flow 6s linear infinite;
++}
++
++.goduck-hero {
++  position: relative;
++  overflow: hidden;
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  flex-wrap: wrap;
++  gap: 12px 24px;
++  margin-bottom: 16px;
++  padding: 18px 24px;
++  border-radius: 14px;
++  background:
++    radial-gradient(120% 140% at 0% 0%, rgba(34, 211, 238, 0.16), transparent 55%),
++    radial-gradient(120% 140% at 100% 100%, rgba(244, 114, 182, 0.14), transparent 55%),
++    #0b1020;
++  border: 1px solid rgba(129, 140, 248, 0.35);
++  box-shadow:
++    0 0 0 1px rgba(34, 211, 238, 0.06) inset,
++    0 10px 30px -12px rgba(99, 102, 241, 0.45);
++}
++
++.goduck-hero-grid {
++  position: absolute;
++  inset: 0;
++  background-image:
++    linear-gradient(rgba(129, 140, 248, 0.08) 1px, transparent 1px),
++    linear-gradient(90deg, rgba(129, 140, 248, 0.08) 1px, transparent 1px);
++  background-size: 22px 22px;
++  mask-image: linear-gradient(90deg, rgba(0, 0, 0, 0.9), transparent 85%);
++  pointer-events: none;
++}
++
++.goduck-hero-scan {
++  position: absolute;
++  inset: 0;
++  background: linear-gradient(180deg, transparent, rgba(34, 211, 238, 0.10), transparent);
++  height: 40%;
++  animation: goduck-scan 5s ease-in-out infinite;
++  pointer-events: none;
++}
++
++.goduck-art {
++  position: relative;
++  margin: 0;
++  font-family: 'JetBrains Mono', 'Cascadia Mono', 'Menlo', 'Consolas', 'DejaVu Sans Mono', monospace;
++  font-size: clamp(5px, 1.05vw, 12px);
++  line-height: 1.08;
++  white-space: pre;
++  background: linear-gradient(90deg, #22d3ee 0%, #818cf8 35%, #c084fc 55%, #f472b6 75%, #22d3ee 100%);
++  background-size: 250% 100%;
++  -webkit-background-clip: text;
++  background-clip: text;
++  color: transparent;
++  -webkit-text-fill-color: transparent;
++  filter: drop-shadow(0 0 6px rgba(129, 140, 248, 0.55));
++  animation: goduck-flow 7s linear infinite;
++}
++
++.goduck-hero-meta {
++  position: relative;
++  display: flex;
++  flex-direction: column;
++  align-items: flex-end;
++  gap: 6px;
++  font-family: 'JetBrains Mono', 'Cascadia Mono', 'Menlo', 'Consolas', monospace;
++}
++
++.goduck-hero-tag {
++  display: inline-flex;
++  align-items: center;
++  gap: 8px;
++  padding: 4px 10px;
++  border-radius: 999px;
++  font-size: 11px;
++  letter-spacing: 2px;
++  color: #a5f3fc;
++  background: rgba(34, 211, 238, 0.08);
++  border: 1px solid rgba(34, 211, 238, 0.35);
++}
++
++.goduck-dot {
++  width: 7px;
++  height: 7px;
++  border-radius: 50%;
++  background: #22d3ee;
++  box-shadow: 0 0 8px #22d3ee;
++  animation: goduck-pulse 1.6s ease-in-out infinite;
++}
++
++.goduck-hero-sub {
++  font-size: 12px;
++  color: rgba(199, 210, 254, 0.75);
++  letter-spacing: 0.5px;
++}
++
++.goduck-cursor {
++  margin-left: 2px;
++  color: #f472b6;
++  animation: goduck-blink 1s steps(1) infinite;
++}
++
++@media (max-width: 640px) {
++  .goduck-hero {
++    padding: 14px 16px;
++    justify-content: center;
++  }
++  .goduck-hero-meta {
++    align-items: center;
++  }
++}
++
++@keyframes goduck-flow {
++  to {
++    background-position: 250% 0;
++  }
++}
++
++@keyframes goduck-scan {
++  0% {
++    transform: translateY(-110%);
++  }
++  100% {
++    transform: translateY(260%);
++  }
++}
++
++@keyframes goduck-pulse {
++  50% {
++    opacity: 0.35;
++    transform: scale(0.8);
++  }
++}
++
++@keyframes goduck-blink {
++  50% {
++    opacity: 0;
++  }
++}
++
++@media (prefers-reduced-motion: reduce) {
++  .goduck-text,
++  .goduck-art,
++  .goduck-hero-scan,
++  .goduck-dot,
++  .goduck-cursor {
++    animation: none;
++  }
++}
++
++/* The login card styles .brand-name with its own gradient; keep the GODUCK one. */
++.goduck-text.brand-name,
++.login-app.is-dark .goduck-text.brand-name {
++  font-size: 32px;
++  background: linear-gradient(90deg, #22d3ee, #818cf8, #f472b6, #22d3ee);
++  background-size: 300% 100%;
++  -webkit-background-clip: text;
++  background-clip: text;
++  filter: drop-shadow(0 0 10px rgba(129, 140, 248, 0.45));
++}
++
++.login-app .brand-accent,
++.login-app.is-dark .brand-accent {
++  width: 64px;
++  background: linear-gradient(90deg, #22d3ee, #818cf8, #f472b6);
++}
 diff --git a/frontend/src/layouts/AppSidebar.tsx b/frontend/src/layouts/AppSidebar.tsx
-index e86cc26..1d8a5f5 100644
+index e86cc26..9f7c850 100644
 --- a/frontend/src/layouts/AppSidebar.tsx
 +++ b/frontend/src/layouts/AppSidebar.tsx
 @@ -13,7 +13,6 @@ import {
@@ -22,15 +257,18 @@ index e86cc26..1d8a5f5 100644
    LogoutOutlined,
    MailOutlined,
    MenuOutlined,
-@@ -37,7 +36,6 @@ import { useCommandPalette } from '@/components/command-palette/useCommandPalett
+@@ -35,9 +34,9 @@ import { pauseAnimationsUntilLeave, useTheme } from '@/hooks/useTheme';
+ import { useAllSettings } from '@/api/queries/useAllSettings';
+ import { useCommandPalette } from '@/components/command-palette/useCommandPalette';
  import { PANEL_ROUTES } from '@/routes/panelRoutes';
++import { GoduckWordmark } from '@/components/goduck/GoduckHero';
  import './AppSidebar.css';
  
 -const DONATE_URL = 'https://donate.sanaei.dev/';
  // The palette listens for Ctrl as well as Cmd, so the chip must not show a
  // Mac glyph to the Linux and Windows operators who are most of this panel's.
  const SHORTCUT_MODIFIER = /Mac|iPhone|iPad|iPod/.test(navigator.userAgent) ? '⌘' : 'Ctrl';
-@@ -50,20 +48,6 @@ const SIDEBAR_PINNED_KEY = 'sidebar-pinned';
+@@ -50,20 +49,6 @@ const SIDEBAR_PINNED_KEY = 'sidebar-pinned';
  
  let hoveredAcrossRemounts = false;
  
@@ -51,7 +289,16 @@ index e86cc26..1d8a5f5 100644
  
  function DocsButton({ ariaLabel }: { ariaLabel: string }) {
    return (
-@@ -382,7 +366,6 @@ export default function AppSidebar() {
+@@ -367,7 +352,7 @@ export default function AppSidebar() {
+       >
+         <div className="sider-brand">
+           <div className="brand-block">
+-            <span className="brand-text">{railCollapsed ? '3X' : '3X-UI'}</span>
++            <GoduckWordmark short={railCollapsed} className="brand-text" />
+           </div>
+           {!railCollapsed && (
+             <div className="brand-actions">
+@@ -382,7 +367,6 @@ export default function AppSidebar() {
                  {pinned ? <PushpinFilled aria-hidden /> : <PushpinOutlined aria-hidden />}
                </button>
                <DocsButton ariaLabel={t('menu.docs') || 'Documentation'} />
@@ -59,7 +306,12 @@ index e86cc26..1d8a5f5 100644
                <ThemeCycleButton
                  id="theme-cycle"
                  isDark={isDark}
-@@ -459,7 +442,6 @@ export default function AppSidebar() {
+@@ -455,11 +439,10 @@ export default function AppSidebar() {
+       >
+         <div className="drawer-header">
+           <div className="brand-block">
+-            <span className="drawer-brand">3X-UI</span>
++            <GoduckWordmark className="drawer-brand" />
            </div>
            <div className="drawer-header-actions">
              <DocsButton ariaLabel={t('menu.docs') || 'Documentation'} />
@@ -1175,7 +1427,7 @@ index 0000000..6636643
 +  );
 +}
 diff --git a/frontend/src/pages/index/IndexPage.tsx b/frontend/src/pages/index/IndexPage.tsx
-index c6d4fef..bb37382 100644
+index c6d4fef..649751d 100644
 --- a/frontend/src/pages/index/IndexPage.tsx
 +++ b/frontend/src/pages/index/IndexPage.tsx
 @@ -22,7 +22,6 @@ import { useStatusQuery } from '@/api/queries/useStatusQuery';
@@ -1186,15 +1438,17 @@ index c6d4fef..bb37382 100644
  import { setMessageInstance } from '@/utils/messageBus';
  import OverviewActionBar from './OverviewActionBar';
  import VitalTile from './VitalTile';
-@@ -35,6 +34,7 @@ const JsonEditor = lazy(() => import('@/components/form/JsonEditor'));
+@@ -34,7 +33,9 @@ import type { PanelUpdateInfo } from './PanelUpdateModal';
+ const JsonEditor = lazy(() => import('@/components/form/JsonEditor'));
  const PanelUpdateModal = lazy(() => import('./PanelUpdateModal'));
  const LogModal = lazy(() => import('./LogModal'));
++import GoduckHero from '@/components/goduck/GoduckHero';
  const BackupModal = lazy(() => import('./BackupModal'));
 +const DomainModal = lazy(() => import('./DomainModal'));
  const SystemHistoryModal = lazy(() => import('./SystemHistoryModal'));
  const XrayMetricsModal = lazy(() => import('./XrayMetricsModal'));
  const XrayLogModal = lazy(() => import('./XrayLogModal'));
-@@ -65,6 +65,7 @@ export default function IndexPage() {
+@@ -65,6 +66,7 @@ export default function IndexPage() {
    const [showIp, setShowIp] = useState(false);
    const [logsOpen, setLogsOpen] = useState(false);
    const [backupOpen, setBackupOpen] = useState(false);
@@ -1202,7 +1456,15 @@ index c6d4fef..bb37382 100644
    const [panelUpdateOpen, setPanelUpdateOpen] = useState(false);
    const [sysHistoryOpen, setSysHistoryOpen] = useState(false);
    const [xrayMetricsOpen, setXrayMetricsOpen] = useState(false);
-@@ -208,13 +209,13 @@ export default function IndexPage() {
+@@ -194,6 +196,7 @@ export default function IndexPage() {
+                 />
+               ) : (
+                 <div className="ov-page">
++                  <GoduckHero version={displayVersion} />
+                   <OverviewActionBar
+                     status={status}
+                     isMobile={isMobile}
+@@ -208,13 +211,13 @@ export default function IndexPage() {
                      onOpenAmneziaWGLogs={() => setAmneziawgLogsOpen(true)}
                      onOpenConfig={openConfig}
                      onOpenBackup={() => setBackupOpen(true)}
@@ -1217,7 +1479,7 @@ index c6d4fef..bb37382 100644
  
                    {health && (
                      <div className="ov-health" style={{ color: health.color }}>
-@@ -327,6 +328,9 @@ export default function IndexPage() {
+@@ -327,6 +330,9 @@ export default function IndexPage() {
              onBusy={setBusy}
            />
          </LazyMount>
@@ -1269,10 +1531,14 @@ index 900ce1e..ebec038 100644
      [
        {
 diff --git a/frontend/src/pages/login/LoginPage.tsx b/frontend/src/pages/login/LoginPage.tsx
-index bc9b1c7..b6375f4 100644
+index bc9b1c7..990d184 100644
 --- a/frontend/src/pages/login/LoginPage.tsx
 +++ b/frontend/src/pages/login/LoginPage.tsx
-@@ -26,7 +26,6 @@ import { FormProvider, useForm } from 'react-hook-form';
+@@ -23,10 +23,10 @@ import {
+ } from '@ant-design/icons';
+ 
+ import { FormProvider, useForm } from 'react-hook-form';
++import { GoduckWordmark } from '@/components/goduck/GoduckHero';
  import { HttpUtil, LanguageManager } from '@/utils';
  import { FormField, rhfZodValidate } from '@/components/form/rhf';
  import { setMessageInstance } from '@/utils/messageBus';
@@ -1280,7 +1546,16 @@ index bc9b1c7..b6375f4 100644
  import { pauseAnimationsUntilLeave, useTheme } from '@/hooks/useTheme';
  import { LoginFormSchema, TwoFactorCodeSchema, type LoginFormValues } from '@/schemas/login';
  import './LoginPage.css';
-@@ -254,7 +253,6 @@ export default function LoginPage() {
+@@ -186,7 +186,7 @@ export default function LoginPage() {
+             ) : (
+               <div className="login-card">
+                 <div className="brand">
+-                  <span className="brand-name">3X-UI</span>
++                  <GoduckWordmark className="brand-name" />
+                   <span className="brand-accent" aria-hidden="true" />
+                 </div>
+                 <h2 className="welcome">
+@@ -254,7 +254,6 @@ export default function LoginPage() {
                      </Form.Item>
                    </Form>
                  </FormProvider>
