@@ -35,7 +35,7 @@ BIN_CACHE="/root/.x-ui-kit-bin"
 KIT_REPO="whatken/3x-ui"
 KIT_BRANCH="x-ui-kit"
 KIT_RAW="https://raw.githubusercontent.com/$KIT_REPO/$KIT_BRANCH/x-ui-kit.sh"
-KIT_RELEASE="https://github.com/$KIT_REPO/releases/download/kit-$KIT_VER"
+KIT_BIN_URL="https://raw.githubusercontent.com/$KIT_REPO/$KIT_BRANCH/bin"
 PREBUILT_SHA_AMD64="e8eb94a13dfe053423705045afd741a936309bbfd29886038cf8c43c2a93919a"
 PREBUILT_SHA_ARM64="e7f82906cebc83d4070de1f730cad2331b5dfe7c65fbd4a09ccba4d1966e8743"
 DOMAIN_SET=0
@@ -446,7 +446,7 @@ find_prebuilt() {
   if [ -n "$want" ]; then
     mkdir -p "$BIN_CACHE"
     echo "    从 GitHub 下载编译好的程序 x-ui-linux-$arch ..." >&2
-    if curl -fL --retry 3 --connect-timeout 15 -o "$f.part" "$KIT_RELEASE/x-ui-linux-$arch" >&2 &&
+    if curl -fL --retry 3 --connect-timeout 15 "$KIT_BIN_URL/x-ui-linux-$arch.gz" | gzip -dc > "$f.part" &&
        [ "$(sha256sum "$f.part" | awk '{print $1}')" = "$want" ]; then
       chmod 755 "$f.part" && mv -f "$f.part" "$f"
       echo "$f"; return 0

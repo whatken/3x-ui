@@ -28,4 +28,4 @@ bash <(curl -fsSL https://raw.githubusercontent.com/whatken/3x-ui/x-ui-kit/x-ui-
 bash <(curl -fsSL https://raw.githubusercontent.com/whatken/3x-ui/x-ui-kit/x-ui-kit.sh) install /root/x-ui-kit-backup-日期.tar.gz
 ```
 
-编译好的程序在 Releases 里，脚本会自动下载并校验。装好后可直接使用 `x-ui-kit info / backup / cert / upgrade` 等命令，详见「使用说明.txt」。
+编译好的程序在 bin 目录里，脚本会自动下载并校验。装好后可直接使用 `x-ui-kit info / backup / cert / upgrade` 等命令，详见「使用说明.txt」。
