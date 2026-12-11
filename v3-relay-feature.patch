@@ -2017,7 +2017,7 @@ index 16ea5fb..2db794b 100644
  	g.POST("/balancerOverride", a.balancerOverride)
 diff --git a/internal/web/service/kit_domain.go b/internal/web/service/kit_domain.go
 new file mode 100644
-index 0000000..8e1a8e3
+index 0000000..6984363
 --- /dev/null
 +++ b/internal/web/service/kit_domain.go
 @@ -0,0 +1,152 @@
@@ -2088,7 +2088,7 @@ index 0000000..8e1a8e3
 +	d = strings.ToLower(strings.TrimSpace(d))
 +	d = strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(d, "https://"), "http://"), "/")
 +	if len(d) > 253 || !domainRe.MatchString(d) {
-+		return "", errors.New("域名格式不正确，例如 sz.vizar.cn")
++		return "", errors.New("域名格式不正确，例如 panel.example.com")
 +	}
 +	return d, nil
 +}
@@ -2766,7 +2766,7 @@ index 38a3c67..89f1b47 100644
      "sponsors": {
        "title": "Sponsors",
 diff --git a/internal/web/translation/zh-CN.json b/internal/web/translation/zh-CN.json
-index 0ef6028..c5de9f9 100644
+index 0ef6028..4aa89fb 100644
 --- a/internal/web/translation/zh-CN.json
 +++ b/internal/web/translation/zh-CN.json
 @@ -292,7 +292,38 @@
@@ -2790,7 +2790,7 @@ index 0ef6028..c5de9f9 100644
 +        "serverIp": "本机 IP",
 +        "unavailable": "没有检测到 x-ui-kit 的域名服务。请在服务器上运行一次：x-ui-kit enable-web-domain",
 +        "newDomain": "新域名",
-+        "placeholder": "例如 sz.vizar.cn",
++        "placeholder": "例如 panel.example.com",
 +        "check": "检查解析",
 +        "match": "{domain} 已解析到本机 {ip}，可以申请证书。",
 +        "mismatch": "{domain} 解析到 {resolved}，不是本机 {ip}。请先到域名后台添加 A 记录：主机记录填域名前缀，记录值填 {ip}，等几分钟再检查。",
@@ -2873,7 +2873,7 @@ index 0ef6028..c5de9f9 100644
      "hosts": {
        "addHost": "添加主机",
 diff --git a/internal/web/translation/zh-TW.json b/internal/web/translation/zh-TW.json
-index e77b37a..8eb0625 100644
+index e77b37a..8cb85d5 100644
 --- a/internal/web/translation/zh-TW.json
 +++ b/internal/web/translation/zh-TW.json
 @@ -292,7 +292,38 @@
@@ -2897,7 +2897,7 @@ index e77b37a..8eb0625 100644
 +        "serverIp": "本機 IP",
 +        "unavailable": "沒有檢測到 x-ui-kit 的域名服務。請在服務器上運行一次：x-ui-kit enable-web-domain",
 +        "newDomain": "新域名",
-+        "placeholder": "例如 sz.vizar.cn",
++        "placeholder": "例如 panel.example.com",
 +        "check": "檢查解析",
 +        "match": "{domain} 已解析到本機 {ip}，可以申請證書。",
 +        "mismatch": "{domain} 解析到 {resolved}，不是本機 {ip}。請先到域名後台添加 A 記錄：主機記錄填域名前綴，記錄值填 {ip}，等幾分鐘再檢查。",

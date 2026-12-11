@@ -8,10 +8,10 @@
 bash <(curl -fsSL https://raw.githubusercontent.com/whatken/3x-ui/x-ui-kit/x-ui-kit.sh) install
 ```
 
-安装时会询问域名；也可以直接指定：
+安装时会询问域名：直接回车 = 先不用域名（用 IP 访问），以后可在面板首页「域名证书」里一键添加。也可以直接指定：
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/whatken/3x-ui/x-ui-kit/x-ui-kit.sh) install --domain sz.vizar.cn
+bash <(curl -fsSL https://raw.githubusercontent.com/whatken/3x-ui/x-ui-kit/x-ui-kit.sh) install --domain panel.example.com
 ```
 
 ## 已装好的机器升级（数据、端口、账号不变）

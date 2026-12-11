@@ -26,14 +26,14 @@ x-ui-kit —— 3x-ui v3.11.0 安装 / 升级 / 备份 / 恢复工具（2026.12.
      x-ui-linux-arm64    （ARM 服务器用这个；不确定就两个都传）
 2. 运行：
      cd /root && bash x-ui-kit.sh install
-3. 按提示输入域名，例如 sz.vizar.cn（直接回车用 mg.vizar.cn，输入 none 不用域名）
+3. 按提示输入域名，例如 panel.example.com（直接回车 = 先不用域名，用 IP 访问）
    - 域名已解析到本机：自动申请正式证书
    - 还没解析：可以先去改解析，改好按回车重新检查；或输入 s 跳过，
      装好后在面板「域名证书」里一键申请
 4. 装完屏幕上会显示管理地址、账号、密码
 
 不想被问，可以直接写在命令里：
-     bash x-ui-kit.sh install --domain sz.vizar.cn
+     bash x-ui-kit.sh install --domain panel.example.com
 
 ========================================================
 已经装过旧版的机器：只升级程序（数据、端口、账号都不变）
