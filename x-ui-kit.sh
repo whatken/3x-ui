@@ -7,6 +7,7 @@
 #   加 --domain 域名 可直接指定证书域名、不再询问（不加且直接回车 = 不用域名，用 IP 访问）
 #   加 --bin 文件 用指定的已编译程序（不加时自动用同目录的 x-ui-linux-amd64 / arm64，找不到才现场编译）
 #   x-ui-kit upgrade     已装好的机器：只换成新版程序（数据、端口、账号都不变）
+#   x-ui-kit bbr         开启 BBR 加速（install / upgrade 会自动开启）
 #   x-ui-kit enable-web-domain  启用面板里的「域名证书」功能（install / upgrade 会自动启用）
 #   x-ui-kit cert [域名]  域名已解析到本机时申请正式证书（Let's Encrypt，自动续期）到 /root/ygkkkca
 #   x-ui-kit backup      备份数据库 + 所有节点用到的证书文件，生成 /root/x-ui-kit-backup-日期.tar.gz
@@ -29,7 +30,7 @@ HELPER="$KIT_LIB/helper.py"
 LEGACY_CERT_DIR="/root/ygkkkca"
 DEFAULT_CN="cloudflare.node-ssl.cdn-alibaba.com"
 CERT_DOMAIN="none"
-KIT_VER="2026.12.11.3"
+KIT_VER="2026.12.11.4"
 KIT_DIR="$DB_DIR/kit"
 BIN_CACHE="/root/.x-ui-kit-bin"
 KIT_REPO="whatken/3x-ui"
@@ -409,6 +410,7 @@ cmd_info() {
   write_helper
   panel_settings
   echo "管理地址: $(panel_scheme)://$(panel_host):${PANEL_PORT}/${PANEL_PATH}/"
+  echo "BBR 加速: $( [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" = bbr ] && echo 已开启 || echo "未开启（运行 x-ui-kit bbr 开启）")"
   [ -f /root/x-ui-login.txt ] && { echo "--- /root/x-ui-login.txt ---"; cat /root/x-ui-login.txt; }
 }
 
@@ -632,6 +634,34 @@ obtain_binary() {
   NEW_BIN="$BIN_CACHE/x-ui-${XUI_VER}-${KIT_VER}-${GOARCH}"
   install -m 755 "$BUILD_DIR/x-ui-relay" "$NEW_BIN"
   cp -f "$NEW_BIN" "/root/x-ui-linux-${GOARCH}.selfbuilt" 2>/dev/null || true
+}
+
+# Turn on BBR (with fq) and keep it across reboots; skip when it is on or unsupported.
+enable_bbr() {
+  local cur avail
+  cur=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)
+  if [ "$cur" = bbr ]; then
+    green "    BBR 已经是开启状态"
+    return 0
+  fi
+  modprobe tcp_bbr 2>/dev/null || true
+  avail=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)
+  if ! printf '%s' "$avail" | grep -qw bbr; then
+    yellow "    这台机器的内核不支持 BBR（$(uname -r)，需要 4.9 以上），已跳过"
+    return 0
+  fi
+  echo tcp_bbr > /etc/modules-load.d/x-ui-kit-bbr.conf 2>/dev/null || true
+  cat > /etc/sysctl.d/99-x-ui-kit-bbr.conf <<'SYSCTL_EOF'
+net.core.default_qdisc=fq
+net.ipv4.tcp_congestion_control=bbr
+SYSCTL_EOF
+  sysctl -q -p /etc/sysctl.d/99-x-ui-kit-bbr.conf >/dev/null 2>&1 || true
+  cur=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)
+  if [ "$cur" = bbr ]; then
+    green "    已开启 BBR 加速（重启后也会保持）"
+  else
+    yellow "    没能开启 BBR（容器类 VPS 如 OpenVZ / LXC 不允许修改），已跳过"
+  fi
 }
 
 wait_running() {
@@ -3019,7 +3049,8 @@ cmd_upgrade() {
   green "==> 1/3 准备新版程序"
   install_self
   obtain_binary
-  green "==> 2/3 替换程序（数据库、端口、账号、节点都不动）"
+  green "==> 2/3 替换程序（数据库、端口、账号、节点都不动），开启 BBR"
+  enable_bbr
   systemctl stop x-ui
   cp -f "$XUI_DIR/x-ui" "$XUI_DIR/x-ui.kit-old"
   install -m 755 "$NEW_BIN" "$XUI_DIR/x-ui"
@@ -3098,7 +3129,8 @@ cmd_install() {
     yellow "    官方脚本的附加步骤报错，但面板本体已安装，继续。"
   }
 
-  green "==> 3/5 换上带新功能的程序"
+  green "==> 3/5 换上带新功能的程序，开启 BBR"
+  enable_bbr
   systemctl stop x-ui
   install -m 755 "$NEW_BIN" "$XUI_DIR/x-ui"
   write_dropin
@@ -3210,8 +3242,9 @@ case "${1:-}" in
   openports) cmd_openports ;;
   resetlogin) cmd_resetlogin ;;
   info) cmd_info ;;
+  bbr) enable_bbr ;;
   *)
     banner
-    sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' 2>/dev/null || true
+    sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//' 2>/dev/null || true
     ;;
 esac
