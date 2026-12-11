@@ -1,3 +1,72 @@
+diff --git a/frontend/src/components/command-palette/CommandPalette.tsx b/frontend/src/components/command-palette/CommandPalette.tsx
+index ca85055..b7832c1 100644
+--- a/frontend/src/components/command-palette/CommandPalette.tsx
++++ b/frontend/src/components/command-palette/CommandPalette.tsx
+@@ -83,7 +83,6 @@ export const PALETTE_KEYWORDS: Record<string, string[]> = {
+   '/settings': ['settings', 'config', 'port', 'password', 'ssl', 'telegram'],
+   '/xray': ['xray', 'templates', 'balancer', 'dns'],
+   '/api-docs': ['api', 'api docs', 'swagger', 'rest api', 'endpoints'],
+-  '/sponsors': ['sponsors', 'sponsor', 'partners'],
+ };
+ 
+ export default function CommandPalette() {
+diff --git a/frontend/src/layouts/AppSidebar.tsx b/frontend/src/layouts/AppSidebar.tsx
+index e86cc26..1d8a5f5 100644
+--- a/frontend/src/layouts/AppSidebar.tsx
++++ b/frontend/src/layouts/AppSidebar.tsx
+@@ -13,7 +13,6 @@ import {
+   DatabaseOutlined,
+   DiscordOutlined,
+   GithubOutlined,
+-  HeartOutlined,
+   LogoutOutlined,
+   MailOutlined,
+   MenuOutlined,
+@@ -37,7 +36,6 @@ import { useCommandPalette } from '@/components/command-palette/useCommandPalett
+ import { PANEL_ROUTES } from '@/routes/panelRoutes';
+ import './AppSidebar.css';
+ 
+-const DONATE_URL = 'https://donate.sanaei.dev/';
+ // The palette listens for Ctrl as well as Cmd, so the chip must not show a
+ // Mac glyph to the Linux and Windows operators who are most of this panel's.
+ const SHORTCUT_MODIFIER = /Mac|iPhone|iPad|iPod/.test(navigator.userAgent) ? '⌘' : 'Ctrl';
+@@ -50,20 +48,6 @@ const SIDEBAR_PINNED_KEY = 'sidebar-pinned';
+ 
+ let hoveredAcrossRemounts = false;
+ 
+-function DonateButton({ ariaLabel }: { ariaLabel: string }) {
+-  return (
+-    <a
+-      href={DONATE_URL}
+-      target="_blank"
+-      rel="noopener noreferrer"
+-      className="sidebar-donate"
+-      aria-label={ariaLabel}
+-      title={ariaLabel}
+-    >
+-      <HeartOutlined aria-hidden />
+-    </a>
+-  );
+-}
+ 
+ function DocsButton({ ariaLabel }: { ariaLabel: string }) {
+   return (
+@@ -382,7 +366,6 @@ export default function AppSidebar() {
+                 {pinned ? <PushpinFilled aria-hidden /> : <PushpinOutlined aria-hidden />}
+               </button>
+               <DocsButton ariaLabel={t('menu.docs') || 'Documentation'} />
+-              <DonateButton ariaLabel={t('menu.donate') || 'Donate'} />
+               <ThemeCycleButton
+                 id="theme-cycle"
+                 isDark={isDark}
+@@ -459,7 +442,6 @@ export default function AppSidebar() {
+           </div>
+           <div className="drawer-header-actions">
+             <DocsButton ariaLabel={t('menu.docs') || 'Documentation'} />
+-            <DonateButton ariaLabel={t('menu.donate') || 'Donate'} />
+             <ThemeCycleButton
+               id="theme-cycle-drawer"
+               isDark={isDark}
 diff --git a/frontend/src/lib/xray/inbound-link.ts b/frontend/src/lib/xray/inbound-link.ts
 index e50f4cf..219085c 100644
 --- a/frontend/src/lib/xray/inbound-link.ts
@@ -1106,10 +1175,18 @@ index 0000000..6636643
 +  );
 +}
 diff --git a/frontend/src/pages/index/IndexPage.tsx b/frontend/src/pages/index/IndexPage.tsx
-index c6d4fef..2d3cbd6 100644
+index c6d4fef..bb37382 100644
 --- a/frontend/src/pages/index/IndexPage.tsx
 +++ b/frontend/src/pages/index/IndexPage.tsx
-@@ -35,6 +35,7 @@ const JsonEditor = lazy(() => import('@/components/form/JsonEditor'));
+@@ -22,7 +22,6 @@ import { useStatusQuery } from '@/api/queries/useStatusQuery';
+ import { useMediaQuery } from '@/hooks/useMediaQuery';
+ import AppSidebar from '@/layouts/AppSidebar';
+ import { LazyMount } from '@/components/utility';
+-import SponsorSlot from '@/components/sponsor/SponsorSlot';
+ import { setMessageInstance } from '@/utils/messageBus';
+ import OverviewActionBar from './OverviewActionBar';
+ import VitalTile from './VitalTile';
+@@ -35,6 +34,7 @@ const JsonEditor = lazy(() => import('@/components/form/JsonEditor'));
  const PanelUpdateModal = lazy(() => import('./PanelUpdateModal'));
  const LogModal = lazy(() => import('./LogModal'));
  const BackupModal = lazy(() => import('./BackupModal'));
@@ -1117,7 +1194,7 @@ index c6d4fef..2d3cbd6 100644
  const SystemHistoryModal = lazy(() => import('./SystemHistoryModal'));
  const XrayMetricsModal = lazy(() => import('./XrayMetricsModal'));
  const XrayLogModal = lazy(() => import('./XrayLogModal'));
-@@ -65,6 +66,7 @@ export default function IndexPage() {
+@@ -65,6 +65,7 @@ export default function IndexPage() {
    const [showIp, setShowIp] = useState(false);
    const [logsOpen, setLogsOpen] = useState(false);
    const [backupOpen, setBackupOpen] = useState(false);
@@ -1125,7 +1202,7 @@ index c6d4fef..2d3cbd6 100644
    const [panelUpdateOpen, setPanelUpdateOpen] = useState(false);
    const [sysHistoryOpen, setSysHistoryOpen] = useState(false);
    const [xrayMetricsOpen, setXrayMetricsOpen] = useState(false);
-@@ -208,6 +210,7 @@ export default function IndexPage() {
+@@ -208,13 +209,13 @@ export default function IndexPage() {
                      onOpenAmneziaWGLogs={() => setAmneziawgLogsOpen(true)}
                      onOpenConfig={openConfig}
                      onOpenBackup={() => setBackupOpen(true)}
@@ -1133,7 +1210,14 @@ index c6d4fef..2d3cbd6 100644
                      onOpenSystemHistory={() => setSysHistoryOpen(true)}
                      onOpenXrayMetrics={() => setXrayMetricsOpen(true)}
                      onOpenPanelUpdate={() => setPanelUpdateOpen(true)}
-@@ -327,6 +330,9 @@ export default function IndexPage() {
+                     onOpenVersionSwitch={() => setVersionOpen(true)}
+                   />
+ 
+-                  <SponsorSlot slot="dashboard" />
+ 
+                   {health && (
+                     <div className="ov-health" style={{ color: health.color }}>
+@@ -327,6 +328,9 @@ export default function IndexPage() {
              onBusy={setBusy}
            />
          </LazyMount>
@@ -1184,6 +1268,26 @@ index 900ce1e..ebec038 100644
      ],
      [
        {
+diff --git a/frontend/src/pages/login/LoginPage.tsx b/frontend/src/pages/login/LoginPage.tsx
+index bc9b1c7..b6375f4 100644
+--- a/frontend/src/pages/login/LoginPage.tsx
++++ b/frontend/src/pages/login/LoginPage.tsx
+@@ -26,7 +26,6 @@ import { FormProvider, useForm } from 'react-hook-form';
+ import { HttpUtil, LanguageManager } from '@/utils';
+ import { FormField, rhfZodValidate } from '@/components/form/rhf';
+ import { setMessageInstance } from '@/utils/messageBus';
+-import SponsorSlot from '@/components/sponsor/SponsorSlot';
+ import { pauseAnimationsUntilLeave, useTheme } from '@/hooks/useTheme';
+ import { LoginFormSchema, TwoFactorCodeSchema, type LoginFormValues } from '@/schemas/login';
+ import './LoginPage.css';
+@@ -254,7 +253,6 @@ export default function LoginPage() {
+                     </Form.Item>
+                   </Form>
+                 </FormProvider>
+-                <SponsorSlot slot="login" variant="compact" className="login-sponsor" />
+               </div>
+             )}
+           </div>
 diff --git a/frontend/src/pages/xray/outbounds/OutboundsTab.tsx b/frontend/src/pages/xray/outbounds/OutboundsTab.tsx
 index b53a86e..0825ccd 100644
 --- a/frontend/src/pages/xray/outbounds/OutboundsTab.tsx
@@ -1698,6 +1802,34 @@ index 0000000..ec98bd2
 +    </Modal>
 +  );
 +}
+diff --git a/frontend/src/routes/panelRoutes.tsx b/frontend/src/routes/panelRoutes.tsx
+index b003a11..63ea3be 100644
+--- a/frontend/src/routes/panelRoutes.tsx
++++ b/frontend/src/routes/panelRoutes.tsx
+@@ -3,7 +3,6 @@ import type { ComponentType } from 'react';
+ import {
+   ApiOutlined,
+   ClusterOutlined,
+-  CrownOutlined,
+   DashboardOutlined,
+   ExportOutlined,
+   GlobalOutlined,
+@@ -24,7 +23,6 @@ const HostsPage = lazy(() => import('@/pages/hosts/HostsPage'));
+ const SettingsPage = lazy(() => import('@/pages/settings/SettingsPage'));
+ const XrayPage = lazy(() => import('@/pages/xray/XrayPage'));
+ const ApiDocsPage = lazy(() => import('@/pages/api-docs/ApiDocsPage'));
+-const SponsorsPage = lazy(() => import('@/pages/sponsors/SponsorsPage'));
+ 
+ export interface PanelRoute {
+   path: string;
+@@ -47,7 +45,6 @@ export const PANEL_ROUTES: PanelRoute[] = [
+   { path: '/settings', titleKey: 'menu.settings', icon: SettingOutlined, component: SettingsPage },
+   { path: '/xray', titleKey: 'menu.xray', icon: ToolOutlined, component: XrayPage },
+   { path: '/api-docs', titleKey: 'menu.apiDocs', icon: ApiOutlined, component: ApiDocsPage },
+-  { path: '/sponsors', titleKey: 'menu.sponsors', icon: CrownOutlined, component: SponsorsPage },
+ ];
+ 
+ export const PANEL_ROUTE_PATHS = PANEL_ROUTES.map((route) => route.path);
 diff --git a/frontend/src/test/overview-update-tag-keyboard.test.tsx b/frontend/src/test/overview-update-tag-keyboard.test.tsx
 index 93ee645..ecdae86 100644
 --- a/frontend/src/test/overview-update-tag-keyboard.test.tsx
@@ -2386,6 +2518,51 @@ index 0000000..1f6b590
 +		report.Inbounds, len(report.CertsCreated), len(report.PortsOpened))
 +	return report, nil
 +}
+diff --git a/internal/web/service/panel/sponsor.go b/internal/web/service/panel/sponsor.go
+index 0df1d46..8e79729 100644
+--- a/internal/web/service/panel/sponsor.go
++++ b/internal/web/service/panel/sponsor.go
+@@ -59,6 +59,9 @@ type sponsorLogo struct {
+ 	retryAt     time.Time
+ }
+ 
++// sponsorsDisabled turns off the remote sponsor ads (x-ui-kit build).
++var sponsorsDisabled = true
++
+ var (
+ 	sponsorsURL     = "https://raw.githubusercontent.com/MHSanaei/sponsors/refs/heads/main/3X/sponsors.json"
+ 	sponsorLogoBase = "https://raw.githubusercontent.com/MHSanaei/sponsors/refs/heads/main/3X/logos/"
+@@ -80,6 +83,10 @@ var (
+ // GetSponsors returns the currently active sponsors. The remote file is cached, but the
+ // window is re-checked on every call so a slot starts exactly at From and ends at Until.
+ func (s *PanelService) GetSponsors() (*SponsorList, error) {
++	// x-ui-kit: sponsor ads are disabled; nothing is fetched or shown.
++	if sponsorsDisabled {
++		return &SponsorList{Sponsors: []Sponsor{}}, nil
++	}
+ 	raw, err := cachedSponsors()
+ 	if err != nil {
+ 		return nil, err
+@@ -110,6 +117,9 @@ func cachedSponsors() (*SponsorList, error) {
+ 
+ // GetSponsorLogo returns the image bytes for a logo of a currently active sponsor.
+ func (s *PanelService) GetSponsorLogo(name string) ([]byte, string, error) {
++	if sponsorsDisabled {
++		return nil, "", ErrSponsorLogoUnknown
++	}
+ 	// Validated here, not only via list membership, so name can never carry a path or URL.
+ 	if !sponsorLogoRe.MatchString(name) {
+ 		return nil, "", ErrSponsorLogoUnknown
+diff --git a/internal/web/service/panel/sponsor_kit_test.go b/internal/web/service/panel/sponsor_kit_test.go
+new file mode 100644
+index 0000000..38b36db
+--- /dev/null
++++ b/internal/web/service/panel/sponsor_kit_test.go
+@@ -0,0 +1,4 @@
++package panel
++
++// The upstream sponsor tests exercise the fetch path, which x-ui-kit disables.
++func init() { sponsorsDisabled = false }
 diff --git a/internal/web/service/relay.go b/internal/web/service/relay.go
 new file mode 100644
 index 0000000..901066b
