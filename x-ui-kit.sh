@@ -31,7 +31,7 @@ HELPER="$KIT_LIB/helper.py"
 LEGACY_CERT_DIR="/root/ygkkkca"
 DEFAULT_CN="cloudflare.node-ssl.cdn-alibaba.com"
 CERT_DOMAIN="none"
-KIT_VER="2026.12.11.5"
+KIT_VER="2026.12.11.6"
 KIT_DIR="$DB_DIR/kit"
 BIN_CACHE="/root/.x-ui-kit-bin"
 KIT_REPO="whatken/3x-ui"
@@ -313,9 +313,15 @@ cmd_cert() {
       case "$mode" in *standalone*) firewall_allow 80/tcp ;; *) firewall_allow 443/tcp ;; esac
       if [ ! -x "$acme" ]; then
         command -v socat >/dev/null || { apt-get install -y socat >/dev/null 2>&1 || dnf install -y socat >/dev/null 2>&1 || yum install -y socat >/dev/null 2>&1 || true; }
-        curl -fsSL https://get.acme.sh | sh -s email="admin@${domain#*.}" >/dev/null 2>&1 || true
+        # acme.sh installs into $HOME, which systemd services (the web-domain helper) do not set.
+        (cd /root && HOME=/root curl -fsSL https://get.acme.sh | HOME=/root sh -s email="admin@${domain#*.}") >/tmp/x-ui-kit-acme-install.log 2>&1 || true
+      fi
+      if [ ! -x "$acme" ]; then
+        yellow "    证书工具 acme.sh 安装失败（详情：/tmp/x-ui-kit-acme-install.log）"
+        tail -n 15 /tmp/x-ui-kit-acme-install.log 2>/dev/null || true
       fi
       if [ -x "$acme" ]; then
+        export HOME=/root
         "$acme" --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
         # shellcheck disable=SC2086
         if "$acme" --issue -d "$domain" $mode --keylength ec-256 >/tmp/x-ui-kit-acme.log 2>&1 \
@@ -539,6 +545,7 @@ Description=x-ui-kit: change the panel domain requested from the web panel
 
 [Service]
 Type=oneshot
+Environment=HOME=/root
 ExecStart=/usr/local/bin/x-ui-kit web-domain
 TimeoutStartSec=900
 UNIT_EOF
@@ -600,6 +607,8 @@ cmd_web_domain() {
     msg="域名没有解析到本机（现在解析到 ${dip:-无}，本机 $(server_ip)），请先改 A 记录"
   elif grep -q "端口都被占用" "$log"; then
     msg="80 和 443 端口都被别的程序占用（比如宝塔 / nginx），无法申请证书"
+  elif grep -q "acme.sh 安装失败" "$log"; then
+    msg="证书工具 acme.sh 安装失败：服务器可能访问不了 get.acme.sh / GitHub，请看下面的详细日志"
   elif ! grep -q "正式证书申请失败" "$log"; then
     msg="证书申请失败，请看下面的详细日志"
   elif grep -qi "rateLimited\|too many certificates" /tmp/x-ui-kit-acme.log 2>/dev/null; then
