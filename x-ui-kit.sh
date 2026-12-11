@@ -31,7 +31,7 @@ HELPER="$KIT_LIB/helper.py"
 LEGACY_CERT_DIR="/root/ygkkkca"
 DEFAULT_CN="cloudflare.node-ssl.cdn-alibaba.com"
 CERT_DOMAIN="none"
-KIT_VER="2026.12.11.6"
+KIT_VER="2026.12.11.7"
 KIT_DIR="$DB_DIR/kit"
 BIN_CACHE="/root/.x-ui-kit-bin"
 KIT_REPO="whatken/3x-ui"
@@ -324,7 +324,7 @@ cmd_cert() {
         export HOME=/root
         "$acme" --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
         # shellcheck disable=SC2086
-        if "$acme" --issue -d "$domain" $mode --keylength ec-256 >/tmp/x-ui-kit-acme.log 2>&1 \
+        if "$acme" --issue -d "$domain" $mode --keylength ec-384 >/tmp/x-ui-kit-acme.log 2>&1 \
           || grep -q "Domains not changed\|Skip, Next renewal" /tmp/x-ui-kit-acme.log; then
           mkdir -p "$LEGACY_CERT_DIR"
           if "$acme" --install-cert -d "$domain" --ecc \
