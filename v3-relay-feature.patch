@@ -337,10 +337,10 @@ index e50f4cf..219085c 100644
    if (remark) {
 diff --git a/frontend/src/pages/inbounds/InboundTemplateModal.tsx b/frontend/src/pages/inbounds/InboundTemplateModal.tsx
 new file mode 100644
-index 0000000..f6ec8d0
+index 0000000..04c9f4b
 --- /dev/null
 +++ b/frontend/src/pages/inbounds/InboundTemplateModal.tsx
-@@ -0,0 +1,523 @@
+@@ -0,0 +1,699 @@
 +import { useCallback, useEffect, useState } from 'react';
 +import { useTranslation } from 'react-i18next';
 +import {
@@ -379,13 +379,14 @@ index 0000000..f6ec8d0
 +import { InboundFormSchema } from '@/schemas/forms/inbound-form';
 +import { SniffingSchema } from '@/schemas/primitives/sniffing';
 +import { TcpStreamSettingsSchema } from '@/schemas/protocols/stream/tcp';
++import { XHttpStreamSettingsSchema } from '@/schemas/protocols/stream/xhttp';
 +import { HysteriaStreamSettingsSchema } from '@/schemas/protocols/stream/hysteria';
 +import { RealityStreamSettingsSchema } from '@/schemas/protocols/security/reality';
 +import type { RealityScanResult } from '@/generated/types';
 +
 +type Raw = Record<string, unknown>;
 +
-+type ItemKey = 'vless_reality' | 'trojan_tls' | 'hysteria2' | 'tuic';
++type ItemKey = 'vless_reality' | 'trojan_tls' | 'hysteria2' | 'tuic' | 'trojan_real' | 'vless_xhttp_cdn';
 +type TemplateKey = 'all' | ItemKey | 'anytls';
 +
 +interface TemplateItem {
@@ -421,7 +422,34 @@ index 0000000..f6ec8d0
 +  trojan_tls: { key: 'trojan_tls', label: 'Trojan', remark: 'Trojan-TLS', protocol: 'trojan' },
 +  hysteria2: { key: 'hysteria2', label: 'Hysteria2', remark: 'Hysteria2', protocol: 'hysteria' },
 +  tuic: { key: 'tuic', label: 'TUIC v5', remark: 'TUIC', protocol: 'tuic' },
++  trojan_real: {
++    key: 'trojan_real',
++    label: 'Trojan + 正式证书 + 伪装网站',
++    remark: 'Trojan-Real',
++    protocol: 'trojan',
++  },
++  vless_xhttp_cdn: {
++    key: 'vless_xhttp_cdn',
++    label: 'VLESS + XHTTP + Cloudflare CDN',
++    remark: 'VLESS-XHTTP-CDN',
++    protocol: 'vless',
++  },
 +};
++
++// x-ui-kit keeps the panel domain certificate here (see "域名证书").
++const DOMAIN_CERT_FILE = '/root/ygkkkca/cert.crt';
++const DOMAIN_KEY_FILE = '/root/ygkkkca/private.key';
++// Loopback page served by the panel (internal/web/service/decoy.go).
++const DECOY_SITE = '127.0.0.1:47080';
++// Cloudflare only proxies these HTTPS ports.
++const CF_HTTPS_PORTS = [2053, 2083, 2087, 8443, 2096, 443];
++const DOMAIN_KEYS: ItemKey[] = ['trojan_real', 'vless_xhttp_cdn'];
++
++interface KitDomainInfo {
++  domain: string;
++  trusted: boolean;
++  serverIp: string;
++}
 +
 +const ALL_KEYS: ItemKey[] = ['vless_reality', 'trojan_tls', 'hysteria2', 'tuic'];
 +const SELF_SIGNED: ItemKey[] = ['trojan_tls', 'hysteria2', 'tuic'];
@@ -461,6 +489,31 @@ index 0000000..f6ec8d0
 +  sni: string;
 +  keys?: { privateKey: string; publicKey: string };
 +  cert?: SelfSignedCert;
++  domain?: string;
++  cdnDomain?: string;
++  port?: number;
++}
++
++function withDomainCertFiles(tls: Raw, serverName: string): Raw {
++  const certs = Array.isArray(tls.certificates) ? (tls.certificates as Raw[]) : [];
++  tls.certificates = [
++    {
++      ...(certs[0] ?? {}),
++      useFile: true,
++      certificateFile: DOMAIN_CERT_FILE,
++      keyFile: DOMAIN_KEY_FILE,
++      certificate: [],
++      key: [],
++    },
++  ];
++  tls.serverName = serverName;
++  return tls;
++}
++
++// Default CDN host for a panel domain: sz.example.com -> cdn-sz.example.com.
++export function suggestCdnDomain(domain: string): string {
++  const parts = domain.split('.');
++  return parts.length > 2 ? `cdn-${parts[0]}.${parts.slice(1).join('.')}` : `cdn.${domain}`;
 +}
 +
 +// Builds settings/streamSettings for one template, mirroring what the inbound
@@ -488,6 +541,41 @@ index 0000000..f6ec8d0
 +        clients: [createDefaultVlessClient({ flow: 'xtls-rprx-vision' })],
 +      },
 +      streamSettings: { network: 'tcp', security: 'reality', tcpSettings: tcp, realitySettings: reality },
++    };
++  }
++  if (key === 'trojan_real') {
++    if (!ctx.domain) throw new Error('domain');
++    const tls = withDomainCertFiles(createTlsSettingsWithDefaultCert('tcp'), ctx.domain);
++    // HTTP/1.1 only, so the fallback web server never has to speak cleartext h2.
++    tls.alpn = ['http/1.1'];
++    return {
++      settings: {
++        ...createDefaultTrojanInboundSettings(),
++        clients: [createDefaultTrojanClient()],
++        fallbacks: [{ name: '', alpn: '', path: '', dest: DECOY_SITE, xver: 0 }],
++      },
++      streamSettings: { network: 'tcp', security: 'tls', tcpSettings: tcp, tlsSettings: tls },
++    };
++  }
++  if (key === 'vless_xhttp_cdn') {
++    if (!ctx.domain || !ctx.cdnDomain) throw new Error('domain');
++    const xhttp = XHttpStreamSettingsSchema.parse({}) as Raw;
++    xhttp.path = `/${RandomUtil.randomLowerAndNum(12)}`;
++    xhttp.host = ctx.cdnDomain;
++    xhttp.mode = 'auto';
++    return {
++      settings: {
++        ...createDefaultVlessInboundSettings(),
++        clients: [createDefaultVlessClient({ flow: '' })],
++      },
++      streamSettings: {
++        network: 'xhttp',
++        security: 'tls',
++        xhttpSettings: xhttp,
++        tlsSettings: withDomainCertFiles(createTlsSettingsWithDefaultCert('xhttp'), ctx.cdnDomain),
++        // Share links point at the Cloudflare host, not this server's IP.
++        externalProxy: [{ forceTls: 'tls', dest: ctx.cdnDomain, port: ctx.port ?? 443, remark: 'CDN', sni: ctx.cdnDomain }],
++      },
 +    };
 +  }
 +  const cert = ctx.cert;
@@ -592,6 +680,8 @@ index 0000000..f6ec8d0
 +  const [scanning, setScanning] = useState(false);
 +  const [sni, setSni] = useState('www.bing.com');
 +  const [creating, setCreating] = useState(false);
++  const [domainInfo, setDomainInfo] = useState<KitDomainInfo | null>(null);
++  const [cdnDomain, setCdnDomain] = useState('');
 +
 +  const randomPorts = useCallback(
 +    async (list: TemplateItem[]) => {
@@ -601,12 +691,24 @@ index 0000000..f6ec8d0
 +        { count: list.length, exclude: usedPorts.join(',') },
 +        { silent: true },
 +      );
-+      setPortLoading(false);
 +      const ports = msg.success && Array.isArray(msg.obj) ? msg.obj : [];
++      let cfPorts: number[] = [];
++      if (list.some((i) => i.key === 'vless_xhttp_cdn')) {
++        const cf = await HttpUtil.post<number[]>(
++          '/panel/api/xray/relay/freePorts',
++          { candidates: CF_HTTPS_PORTS.join(','), exclude: usedPorts.join(',') },
++          { silent: true },
++        );
++        cfPorts = cf.success && Array.isArray(cf.obj) ? cf.obj : [];
++      }
++      setPortLoading(false);
 +      setItems(
 +        list.map((item, i) => ({
 +          ...item,
-+          port: ports[i] ?? RandomUtil.randomInteger(20000, 60000),
++          port:
++            item.key === 'vless_xhttp_cdn'
++              ? (cfPorts[0] ?? 0)
++              : (ports[i] ?? RandomUtil.randomInteger(20000, 60000)),
 +        })),
 +      );
 +    },
@@ -647,6 +749,13 @@ index 0000000..f6ec8d0
 +    setSni('www.bing.com');
 +    void randomPorts(ALL_KEYS.map((k) => ({ ...ITEMS[k], port: 0 })));
 +    void scanReality();
++    void HttpUtil.get<KitDomainInfo>('/panel/api/server/kitDomain', undefined, { silent: true }).then(
++      (msg) => {
++        const info = msg.success && msg.obj ? msg.obj : null;
++        setDomainInfo(info);
++        if (info?.domain) setCdnDomain(suggestCdnDomain(info.domain));
++      },
++    );
 +    /* eslint-disable-next-line react-hooks/exhaustive-deps */
 +  }, [open]);
 +
@@ -665,14 +774,28 @@ index 0000000..f6ec8d0
 +  const portConflict = (item: TemplateItem) =>
 +    usedPorts.includes(item.port) || items.filter((i) => i.port === item.port).length > 1;
 +  const realityOk = !hasReality || /^[^\s:/]+:\d+$/.test(realityTarget);
++  const needsDomain = items.some((i) => DOMAIN_KEYS.includes(i.key));
++  const hasCdn = items.some((i) => i.key === 'vless_xhttp_cdn');
++  const domainOk = !needsDomain || Boolean(domainInfo?.trusted && domainInfo.domain);
++  const cdnOk = !hasCdn || /^[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(cdnDomain);
 +  const isValid =
 +    items.length > 0 &&
 +    items.every((i) => i.port > 0 && i.port <= 65535 && !portConflict(i)) &&
 +    realityOk &&
++    domainOk &&
++    cdnOk &&
 +    (!hasSelfSigned || sni.trim() !== '');
 +
 +  const buildInbound = async (item: TemplateItem): Promise<Raw> => {
-+    const ctx: TemplateContext = { realityTarget, realityNames, sni: sni.trim() };
++    const ctx: TemplateContext = {
++      realityTarget,
++      realityNames,
++      sni: sni.trim(),
++      domain: domainInfo?.domain,
++      cdnDomain: cdnDomain.trim().toLowerCase(),
++      port: item.port,
++    };
++    if (DOMAIN_KEYS.includes(item.key)) return buildTemplateInbound(item.key, ctx);
 +    if (item.key === 'vless_reality') {
 +      const keys = await HttpUtil.get<{ privateKey: string; publicKey: string }>(
 +        '/panel/api/server/getNewX25519Cert',
@@ -734,6 +857,8 @@ index 0000000..f6ec8d0
 +    { value: 'trojan_tls', label: `Trojan (${t('pages.inbounds.tpl.selfSigned')})` },
 +    { value: 'hysteria2', label: `Hysteria2 (${t('pages.inbounds.tpl.selfSigned')})` },
 +    { value: 'tuic', label: `TUIC (${t('pages.inbounds.tpl.selfSigned')})` },
++    { value: 'trojan_real', label: `🛡 ${ITEMS.trojan_real.label}` },
++    { value: 'vless_xhttp_cdn', label: `☁ ${ITEMS.vless_xhttp_cdn.label}` },
 +    {
 +      value: 'anytls',
 +      label: `AnyTLS (${t('pages.inbounds.tpl.unsupported')})`,
@@ -831,6 +956,57 @@ index 0000000..f6ec8d0
 +              </Space>
 +            )}
 +          </Form.Item>
++        )}
++
++        {needsDomain && !domainOk && (
++          <Alert
++            type="warning"
++            showIcon
++            style={{ marginBottom: 12 }}
++            title={t('pages.inbounds.tpl.needDomain')}
++          />
++        )}
++        {needsDomain && domainOk && (
++          <Alert
++            type="success"
++            showIcon
++            style={{ marginBottom: 12 }}
++            title={t('pages.inbounds.tpl.domainReady', { domain: domainInfo?.domain ?? '' })}
++          />
++        )}
++        {hasCdn && (
++          <Form.Item
++            label={t('pages.inbounds.tpl.cdnDomain')}
++            validateStatus={cdnOk ? undefined : 'error'}
++          >
++            <Input
++              value={cdnDomain}
++              placeholder="cdn-sz.example.com"
++              onChange={(e) => setCdnDomain(e.target.value.trim())}
++            />
++          </Form.Item>
++        )}
++        {hasCdn && items.some((i) => i.key === 'vless_xhttp_cdn' && i.port === 0) && (
++          <Alert type="error" showIcon style={{ marginBottom: 12 }} title={t('pages.inbounds.tpl.cdnNoPort')} />
++        )}
++        {hasCdn && (
++          <Alert
++            type="info"
++            showIcon
++            style={{ marginBottom: 12 }}
++            title={t('pages.inbounds.tpl.cdnStepsTitle')}
++            description={
++              <ol style={{ margin: 0, paddingInlineStart: 18 }}>
++                <li>{t('pages.inbounds.tpl.cdnStep1', { cdn: cdnDomain || '-', ip: domainInfo?.serverIp || '-' })}</li>
++                <li>{t('pages.inbounds.tpl.cdnStep2')}</li>
++                <li>{t('pages.inbounds.tpl.cdnStep3', { domain: domainInfo?.domain ?? '-' })}</li>
++                <li>{t('pages.inbounds.tpl.cdnStep4')}</li>
++              </ol>
++            }
++          />
++        )}
++        {items.some((i) => i.key === 'trojan_real') && domainOk && (
++          <Alert type="info" showIcon style={{ marginBottom: 12 }} title={t('pages.inbounds.tpl.realHint')} />
 +        )}
 +
 +        {hasSelfSigned && (
@@ -2105,6 +2281,72 @@ index b003a11..63ea3be 100644
  ];
  
  export const PANEL_ROUTE_PATHS = PANEL_ROUTES.map((route) => route.path);
+diff --git a/frontend/src/test/inbound-template-domain.test.ts b/frontend/src/test/inbound-template-domain.test.ts
+new file mode 100644
+index 0000000..33d76b0
+--- /dev/null
++++ b/frontend/src/test/inbound-template-domain.test.ts
+@@ -0,0 +1,60 @@
++// @vitest-environment jsdom
++import { describe, expect, it } from 'vitest';
++
++import {
++  buildTemplateInbound,
++  suggestCdnDomain,
++  templatePayload,
++} from '@/pages/inbounds/InboundTemplateModal';
++
++type Raw = Record<string, unknown>;
++
++function wire(key: 'trojan_real' | 'vless_xhttp_cdn', protocol: string, port: number) {
++  const built = buildTemplateInbound(key, {
++    realityTarget: '',
++    realityNames: [],
++    sni: '',
++    domain: 'sz.example.com',
++    cdnDomain: 'cdn-sz.example.com',
++    port,
++  });
++  const result = templatePayload({ protocol, port }, built, 'x');
++  expect(result.error).toBeUndefined();
++  const payload = result.payload as unknown as Raw;
++  return {
++    settings: JSON.parse(payload.settings as string) as Raw,
++    stream: JSON.parse(payload.streamSettings as string) as Raw,
++  };
++}
++
++describe('domain-certificate inbound templates', () => {
++  it('Trojan uses the domain certificate files and falls back to the decoy site', () => {
++    const { settings, stream } = wire('trojan_real', 'trojan', 30443);
++    const tls = stream.tlsSettings as Raw;
++    const cert = (tls.certificates as Raw[])[0];
++    expect(cert.certificateFile).toBe('/root/ygkkkca/cert.crt');
++    expect(cert.keyFile).toBe('/root/ygkkkca/private.key');
++    expect(tls.serverName).toBe('sz.example.com');
++    expect(tls.alpn).toEqual(['http/1.1']);
++    expect((tls.settings as Raw | undefined)?.pinnedPeerCertSha256 ?? []).toEqual([]);
++    expect(settings.fallbacks).toEqual([{ name: '', alpn: '', path: '', dest: '127.0.0.1:47080', xver: 0 }]);
++  });
++
++  it('VLESS XHTTP advertises the CDN host in its share address and HTTP host', () => {
++    const { settings, stream } = wire('vless_xhttp_cdn', 'vless', 2053);
++    expect(stream.network).toBe('xhttp');
++    expect(stream.security).toBe('tls');
++    const xhttp = stream.xhttpSettings as Raw;
++    expect(xhttp.host).toBe('cdn-sz.example.com');
++    expect(xhttp.path).toMatch(/^\/[a-z0-9]{12}$/);
++    expect(stream.externalProxy).toEqual([
++      { forceTls: 'tls', dest: 'cdn-sz.example.com', port: 2053, remark: 'CDN', sni: 'cdn-sz.example.com' },
++    ]);
++    expect(((settings.clients as Raw[])[0] as Raw).flow ?? '').toBe('');
++  });
++
++  it('suggests a CDN host beside the panel domain', () => {
++    expect(suggestCdnDomain('sz.vizar.cn')).toBe('cdn-sz.vizar.cn');
++    expect(suggestCdnDomain('example.com')).toBe('cdn.example.com');
++  });
++});
 diff --git a/frontend/src/test/overview-update-tag-keyboard.test.tsx b/frontend/src/test/overview-update-tag-keyboard.test.tsx
 index 93ee645..ecdae86 100644
 --- a/frontend/src/test/overview-update-tag-keyboard.test.tsx
@@ -2327,10 +2569,10 @@ index 0000000..a111573
 +}
 diff --git a/internal/web/controller/relay.go b/internal/web/controller/relay.go
 new file mode 100644
-index 0000000..2e76bb7
+index 0000000..07ffd5d
 --- /dev/null
 +++ b/internal/web/controller/relay.go
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,66 @@
 +package controller
 +
 +import (
@@ -2385,6 +2627,16 @@ index 0000000..2e76bb7
 +			exclude[p] = true
 +		}
 +	}
++	if raw := c.PostForm("candidates"); raw != "" {
++		var candidates []int
++		for _, v := range strings.Split(raw, ",") {
++			if p, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
++				candidates = append(candidates, p)
++			}
++		}
++		jsonObj(c, a.RelayService.FreeCandidatePorts(candidates, exclude), nil)
++		return
++	}
 +	jsonObj(c, a.RelayService.FreePorts(n, exclude), nil)
 +}
 diff --git a/internal/web/controller/server.go b/internal/web/controller/server.go
@@ -2422,6 +2674,89 @@ index 16ea5fb..2db794b 100644
  	g.POST("/testOutbounds", a.testOutbounds)
  	g.POST("/balancerStatus", a.balancerStatus)
  	g.POST("/balancerOverride", a.balancerOverride)
+diff --git a/internal/web/service/decoy.go b/internal/web/service/decoy.go
+new file mode 100644
+index 0000000..acd743e
+--- /dev/null
++++ b/internal/web/service/decoy.go
+@@ -0,0 +1,77 @@
++package service
++
++import (
++	"net/http"
++	"sync"
++	"time"
++
++	"github.com/mhsanaei/3x-ui/v3/internal/logger"
++)
++
++// DecoySiteAddr is the loopback web server that Trojan / VLESS fallbacks point at,
++// so a prober that is not a client gets an ordinary web page back.
++const DecoySiteAddr = "127.0.0.1:47080"
++
++const decoyPage = `<!DOCTYPE html>
++<html>
++<head>
++<title>Welcome to nginx!</title>
++<style>
++html { color-scheme: light dark; }
++body { width: 35em; margin: 0 auto;
++font-family: Tahoma, Verdana, Arial, sans-serif; }
++</style>
++</head>
++<body>
++<h1>Welcome to nginx!</h1>
++<p>If you see this page, the nginx web server is successfully installed and
++working. Further configuration is required.</p>
++
++<p>For online documentation and support please refer to
++<a href="http://nginx.org/">nginx.org</a>.<br/>
++Commercial support is available at
++<a href="http://nginx.com/">nginx.com</a>.</p>
++
++<p><em>Thank you for using nginx.</em></p>
++</body>
++</html>
++`
++
++const decoyNotFound = `<html>
++<head><title>404 Not Found</title></head>
++<body>
++<center><h1>404 Not Found</h1></center>
++<hr><center>nginx</center>
++</body>
++</html>
++`
++
++var decoyOnce sync.Once
++
++func decoyHandler(w http.ResponseWriter, r *http.Request) {
++	h := w.Header()
++	h.Set("Server", "nginx")
++	h.Set("Content-Type", "text/html")
++	if r.URL.Path != "/" && r.URL.Path != "/index.html" {
++		w.WriteHeader(http.StatusNotFound)
++		_, _ = w.Write([]byte(decoyNotFound))
++		return
++	}
++	_, _ = w.Write([]byte(decoyPage))
++}
++
++// StartDecoySite serves the fallback page once per process; a busy port is logged, not fatal.
++func StartDecoySite() {
++	decoyOnce.Do(func() {
++		srv := &http.Server{
++			Addr:              DecoySiteAddr,
++			Handler:           http.HandlerFunc(decoyHandler),
++			ReadHeaderTimeout: 10 * time.Second,
++		}
++		go func() {
++			if err := srv.ListenAndServe(); err != nil {
++				logger.Warning("decoy site on", DecoySiteAddr, "not started:", err)
++			}
++		}()
++	})
++}
 diff --git a/internal/web/service/kit_domain.go b/internal/web/service/kit_domain.go
 new file mode 100644
 index 0000000..6984363
@@ -2840,10 +3175,10 @@ index 0000000..38b36db
 +func init() { sponsorsDisabled = false }
 diff --git a/internal/web/service/relay.go b/internal/web/service/relay.go
 new file mode 100644
-index 0000000..901066b
+index 0000000..017d7f8
 --- /dev/null
 +++ b/internal/web/service/relay.go
-@@ -0,0 +1,266 @@
+@@ -0,0 +1,283 @@
 +package service
 +
 +import (
@@ -3061,6 +3396,23 @@ index 0000000..901066b
 +	return ports
 +}
 +
++// FreeCandidatePorts returns, in order, the candidates that are free for both TCP and UDP.
++func (s *RelayService) FreeCandidatePorts(candidates []int, exclude map[int]bool) []int {
++	free := []int{}
++	for _, p := range candidates {
++		if p < 1 || p > 65535 || exclude[p] {
++			continue
++		}
++		l, err := net.Listen("tcp", ":"+strconv.Itoa(p))
++		if err != nil {
++			continue
++		}
++		l.Close()
++		free = append(free, p)
++	}
++	return free
++}
++
 +// OpenFirewallPort allows an inbound port in the host firewall (ufw, which the
 +// BT/aaPanel firewall drives on Debian/Ubuntu, or firewalld). Best effort: it
 +// does nothing without an active firewall or for loopback-only inbounds.
@@ -3111,7 +3463,7 @@ index 0000000..901066b
 +	return opened
 +}
 diff --git a/internal/web/translation/en-US.json b/internal/web/translation/en-US.json
-index 38a3c67..89f1b47 100644
+index 38a3c67..0c338bc 100644
 --- a/internal/web/translation/en-US.json
 +++ b/internal/web/translation/en-US.json
 @@ -292,7 +292,38 @@
@@ -3154,7 +3506,7 @@ index 38a3c67..89f1b47 100644
      },
      "inbounds": {
        "totalDownUp": "Total Sent/Received",
-@@ -785,7 +816,27 @@
+@@ -785,7 +816,37 @@
          "peerNumber": "Peer {n}",
          "peerNumberConfig": "Peer {n} config"
        },
@@ -3178,12 +3530,22 @@ index 38a3c67..89f1b47 100644
 +        "firewall": "Ports are opened in ufw/firewalld automatically. Also allow them in the cloud security group:",
 +        "selfSignedHint": "Self-signed certificates: Trojan/Hysteria2 links carry the certificate fingerprint (pcs/pinSHA256) for current clients; TUIC links skip verification. Older clients may need certificate verification turned off manually.",
 +        "create": "Create",
-+        "done": "Inbounds created: {count}"
++        "done": "Inbounds created: {count}",
++        "needDomain": "This template needs a trusted certificate: issue one for this server's domain under \"Domain\" on the dashboard first.",
++        "domainReady": "Uses the Let's Encrypt certificate of {domain}.",
++        "realHint": "Clients may use the IP or the domain; set SNI to the domain and leave certificate checks on. Anyone else opening this port sees an ordinary web page. Port 443 looks most like a real site (switch to 443 if it is free).",
++        "cdnDomain": "CDN domain (proxied, orange cloud, in Cloudflare)",
++        "cdnNoPort": "All Cloudflare HTTPS ports (2053, 2083, 2087, 8443, 2096, 443) are in use; free one first.",
++        "cdnStepsTitle": "Cloudflare setup (do this after creating)",
++        "cdnStep1": "Add an A record in Cloudflare: {cdn} → {ip}, proxied (orange cloud).",
++        "cdnStep2": "SSL/TLS → Overview → encryption mode \"Full\".",
++        "cdnStep3": "Keep the panel domain {domain} DNS-only (grey cloud), or direct nodes stop working.",
++        "cdnStep4": "Import this node's share link; its address is the CDN domain already."
 +      }
      },
      "clients": {
        "tabBasics": "Basics",
-@@ -2492,7 +2543,32 @@
+@@ -2492,7 +2553,32 @@
        "defaultOutboundDesc": "Traffic that does not match any routing rule uses this outbound (Xray uses the first outbound in the list).",
        "routingScript": "Routing Script",
        "routingScriptDesc": "Path to a .lua file defining HandleRoute, absolute or relative to the Xray bin folder. The script then picks every route and Xray ignores all routing rules, the panel's api rule included: send the api inbound to the api outbound or traffic stats and live client changes stop. Xray will not start if the file is missing or invalid.",
@@ -3218,7 +3580,7 @@ index 38a3c67..89f1b47 100644
      "sponsors": {
        "title": "Sponsors",
 diff --git a/internal/web/translation/zh-CN.json b/internal/web/translation/zh-CN.json
-index 0ef6028..4aa89fb 100644
+index 0ef6028..60a446a 100644
 --- a/internal/web/translation/zh-CN.json
 +++ b/internal/web/translation/zh-CN.json
 @@ -292,7 +292,38 @@
@@ -3261,7 +3623,7 @@ index 0ef6028..4aa89fb 100644
      },
      "inbounds": {
        "totalDownUp": "总上传 / 下载",
-@@ -785,7 +816,27 @@
+@@ -785,7 +816,37 @@
          "peerNumberConfig": "Peer {n} 配置"
        },
        "sniffingDestOverride": "目标覆盖",
@@ -3285,12 +3647,22 @@ index 0ef6028..4aa89fb 100644
 +        "firewall": "会自动在 ufw/firewalld 放行端口。云服务商安全组还需手动放行：",
 +        "selfSignedHint": "自签证书：Trojan / Hysteria2 的分享链接带有证书指纹（pcs / pinSHA256），新版客户端可直接使用；TUIC 链接会跳过证书验证。旧客户端可能需要手动开启「跳过证书验证」。",
 +        "create": "一键创建",
-+        "done": "已创建 {count} 个入站"
++        "done": "已创建 {count} 个入站",
++        "needDomain": "这个模板需要正式证书：请先在首页「域名证书」里为本机域名申请正式证书，再回来创建。",
++        "domainReady": "将使用 {domain} 的正式证书（Let's Encrypt）。",
++        "realHint": "客户端地址填 IP 或域名都可以，SNI 填域名，不用开「允许不安全」。别人直接访问这个端口会看到一个普通网页。端口用 443 最像真网站（确认 443 没被占用时可以手动改成 443）。",
++        "cdnDomain": "CDN 域名（在 Cloudflare 开小黄云的那个）",
++        "cdnNoPort": "Cloudflare 支持的端口（2053、2083、2087、8443、2096、443）都被占用了，请先释放一个。",
++        "cdnStepsTitle": "Cloudflare 设置步骤（创建后照着做）",
++        "cdnStep1": "在 Cloudflare 添加 A 记录：{cdn} → {ip}，并打开代理（小黄云）。",
++        "cdnStep2": "SSL/TLS → 概述 → 加密模式选「完全」（Full）。",
++        "cdnStep3": "面板域名 {domain} 保持灰色云（仅 DNS），否则直连节点会断。",
++        "cdnStep4": "复制这个节点的分享链接导入客户端，地址会自动是 CDN 域名。"
 +      }
      },
      "clients": {
        "tabBasics": "基本",
-@@ -2371,7 +2422,32 @@
+@@ -2371,7 +2432,32 @@
        "defaultOutboundDesc": "未匹配任何路由规则的流量走此出站（列表中的第一个出站）。",
        "routingScript": "路由脚本",
        "routingScriptDesc": "定义了 HandleRoute 的 .lua 文件路径，可为绝对路径或相对于 Xray bin 目录的路径。设置后由脚本选择所有路由，Xray 会忽略全部路由规则，包括面板的 api 规则：请把 api 入站路由到 api 出站，否则流量统计和客户端变更的实时生效都会停止。文件不存在或无效时 Xray 无法启动。",
@@ -3325,7 +3697,7 @@ index 0ef6028..4aa89fb 100644
      "hosts": {
        "addHost": "添加主机",
 diff --git a/internal/web/translation/zh-TW.json b/internal/web/translation/zh-TW.json
-index e77b37a..8cb85d5 100644
+index e77b37a..b925848 100644
 --- a/internal/web/translation/zh-TW.json
 +++ b/internal/web/translation/zh-TW.json
 @@ -292,7 +292,38 @@
@@ -3368,7 +3740,7 @@ index e77b37a..8cb85d5 100644
      },
      "inbounds": {
        "totalDownUp": "總上傳 / 下載",
-@@ -785,7 +816,27 @@
+@@ -785,7 +816,37 @@
          "peerNumberConfig": "Peer {n} 設定"
        },
        "sniffingDestOverride": "目標覆寫",
@@ -3392,12 +3764,22 @@ index e77b37a..8cb85d5 100644
 +        "firewall": "會自動在 ufw/firewalld 放行埠。雲端服務商安全組還需手動放行：",
 +        "selfSignedHint": "自簽憑證：Trojan / Hysteria2 的分享連結帶有憑證指紋（pcs / pinSHA256），新版客戶端可直接使用；TUIC 連結會跳過憑證驗證。舊客戶端可能需要手動開啟「跳過憑證驗證」。",
 +        "create": "一鍵建立",
-+        "done": "已建立 {count} 個入站"
++        "done": "已建立 {count} 個入站",
++        "needDomain": "這個模板需要正式證書：請先在首頁「域名證書」裡為本機域名申請正式證書，再回來建立。",
++        "domainReady": "將使用 {domain} 的正式證書（Let's Encrypt）。",
++        "realHint": "客戶端地址填 IP 或域名都可以，SNI 填域名，不用開「允許不安全」。別人直接訪問這個埠會看到一個普通網頁。埠用 443 最像真網站（確認 443 沒被佔用時可以手動改成 443）。",
++        "cdnDomain": "CDN 域名（在 Cloudflare 開小黃雲的那個）",
++        "cdnNoPort": "Cloudflare 支援的埠（2053、2083、2087、8443、2096、443）都被佔用了，請先釋放一個。",
++        "cdnStepsTitle": "Cloudflare 設定步驟（建立後照著做）",
++        "cdnStep1": "在 Cloudflare 新增 A 記錄：{cdn} → {ip}，並開啟代理（小黃雲）。",
++        "cdnStep2": "SSL/TLS → 概述 → 加密模式選「完全」（Full）。",
++        "cdnStep3": "面板域名 {domain} 保持灰色雲（僅 DNS），否則直連節點會斷。",
++        "cdnStep4": "複製這個節點的分享連結匯入客戶端，地址會自動是 CDN 域名。"
 +      }
      },
      "clients": {
        "tabBasics": "基本",
-@@ -2371,7 +2422,32 @@
+@@ -2371,7 +2432,32 @@
        "defaultOutboundDesc": "未符合任何路由規則的流量走此出站（清單中的第一個出站）。",
        "routingScript": "路由腳本",
        "routingScriptDesc": "定義了 HandleRoute 的 .lua 檔案路徑，可為絕對路徑或相對於 Xray bin 資料夾的路徑。設定後由腳本選擇所有路由，Xray 會忽略全部路由規則，包括面板的 api 規則：請將 api 入站路由到 api 出站，否則流量統計與用戶端變更的即時套用都會停止。檔案不存在或無效時 Xray 無法啟動。",
@@ -3431,6 +3813,18 @@ index e77b37a..8cb85d5 100644
      },
      "hosts": {
        "addHost": "新增 Host",
+diff --git a/internal/web/web.go b/internal/web/web.go
+index aaee5db..709d301 100644
+--- a/internal/web/web.go
++++ b/internal/web/web.go
+@@ -535,6 +535,7 @@ func (s *Server) start(restartXray bool, startTgBot bool) (err error) {
+ 		return err
+ 	}
+ 	service.StartTrafficWriter()
++	service.StartDecoySite()
+ 
+ 	// SkipIfStillRunning stops a slow job (e.g. the 5s traffic poll on a large
+ 	// install) from overlapping itself: two concurrent runs of the same job race
 diff --git a/main.go b/main.go
 index a2fbdce..c718511 100644
 --- a/main.go
